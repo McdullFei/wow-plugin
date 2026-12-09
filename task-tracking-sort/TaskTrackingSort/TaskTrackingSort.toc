@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: TaskTrackingSort
+## Title-zhCN: |cff33ff99任务追踪排序|r
+## Notes: Sorts tracked quests: current-map quests first, then by difficulty color (grey, green, yellow, orange, red; unknown after red; disabled last).
+## Notes-zhCN: 当前地图任务置顶，并按难度颜色排序（灰→绿→黄→橙→红；未知排红后，停用最后）。
+## Author: monsterfei
+## Version: 0.1.2
+## SavedVariables: TaskTrackingSortDB
+## X-Category: 任务
+
+Core.lua
+Compat.lua
+QuestData.lua
+SortEngine.lua
+TrackerAdapter.lua
