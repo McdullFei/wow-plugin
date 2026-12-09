@@ -1,0 +1,113 @@
+{
+  "counts": {
+    "dataBuild": "1.60.1.71139",
+    "dataDate": "2026-12-01",
+    "duplicateIds": 0,
+    "duplicateRecords": 272,
+    "invalidRecords": 0,
+    "itemsParsed": 7158,
+    "libraryBooks": 40,
+    "libraryBooksWithCoords": 39,
+    "libraryObjects": 39,
+    "librarySpots": 41,
+    "maps": 53,
+    "objectEntries": 8509,
+    "objectsParsed": 2571,
+    "objectsWithCoords": 2347,
+    "questEntries": 1270,
+    "questsParsed": 6029,
+    "questsWithArea": 1151,
+    "schema": 1,
+    "sourceAddon": "WaypointTracker 1.6.0",
+    "sourceData": "WaypointTracker_Data (WTL1)",
+    "stores": [
+      "att",
+      "att-source-recovery-v2",
+      "community",
+      "pfquest-references",
+      "world"
+    ]
+  },
+  "library": {
+    "books": 40,
+    "booksWithCoordinates": 39,
+    "missing": [
+      {
+        "itemID": 215824,
+        "name": "A Luddite's Guide to Caring for Your Demonic Pet",
+        "reason": "上游没有该物品的来源对象记录（I 记录），不推断坐标"
+      }
+    ],
+    "objects": 39,
+    "spots": 41
+  },
+  "output": {
+    "entries": 9779,
+    "path": "CollectibleGuide/DataBuiltin.lua",
+    "sha256": "600e8827290f3d33d8bac124872aa3570bda6733e85c82d7d7dd7b72d893f4da"
+  },
+  "samples": {
+    "library": {
+      "confidence": "exact",
+      "group": "library-book",
+      "id": "wt:o:386691:1455:757:105",
+      "itemID": 203754,
+      "itemIDs": [
+        203754
+      ],
+      "kind": "object",
+      "label": "Library Book",
+      "mapID": 1455,
+      "objectID": 386691,
+      "questIDs": [
+        79091
+      ],
+      "source": "builtin",
+      "x": 75.7,
+      "y": 10.5
+    },
+    "object": {
+      "confidence": "exact",
+      "group": "library-book",
+      "id": "wt:o:441250:1447:207:620",
+      "itemID": 220348,
+      "itemIDs": [
+        220348
+      ],
+      "kind": "object",
+      "label": "Book",
+      "mapID": 1447,
+      "objectID": 441250,
+      "questIDs": [
+        81952
+      ],
+      "source": "builtin",
+      "x": 20.7,
+      "y": 62.0
+    },
+    "quest": {
+      "confidence": "approximate",
+      "id": "wt:q:1050:1420:844:339",
+      "itemIDs": [
+        5536
+      ],
+      "kind": "quest",
+      "label": "Mythology of the Titans",
+      "mapID": 1420,
+      "objectIDs": [
+        19284
+      ],
+      "questID": 1050,
+      "source": "builtin",
+      "x": 84.4,
+      "y": 33.9
+    }
+  },
+  "source": {
+    "addonVersion": "1.6.0",
+    "dataBuild": "1.60.1.71139",
+    "sha256": "b3156b510cb5d88904833097768afc8dfb04d6469fc98583e35aec879f450564",
+    "url": "https://uires.w.163.com/file/b6c809aba3f34d1f9c671aee395480eb/WaypointTracker-v1.6.0.zip",
+    "zip": "tools/upstream/WaypointTracker-v1.6.0.zip"
+  }
+}

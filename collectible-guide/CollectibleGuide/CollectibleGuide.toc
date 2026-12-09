@@ -1,0 +1,25 @@
+## Interface: 16001
+## Title: CollectibleGuide
+## Title-zhCN: 采集助手
+## Notes: Collectible and pickup point guide with map pins and screen hints.
+## Notes-zhCN: 采集/拾取点指引：当前地图标记、选中用户路点、屏幕方向提示。
+## Author: monsterfei
+## Version: 0.2.0
+## SavedVariables: CollectibleGuideDB
+## SavedVariablesPerCharacter: CollectibleGuideCharDB
+## X-Category: Map
+## X-License: GPL-3.0
+
+# 加载顺序：纯工具 -> 数据/存储 -> 完成度 -> 导航/UI -> 能力探测 -> 命令 -> 核心
+Util.lua
+Data.lua
+DataBuiltin.lua
+Store.lua
+Progress.lua
+Nav.lua
+MapPins.lua
+ScreenMarker.lua
+Compat.lua
+Probe.lua
+Commands.lua
+Core.lua
