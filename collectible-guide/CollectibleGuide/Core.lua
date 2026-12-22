@@ -2,7 +2,7 @@
 local ADDON_NAME, ns = ...
 if type(ns) ~= "table" then ns = {} end
 
-ns.version = "0.2.0"
+ns.version = "0.2.3"
 
 local Core = {}
 ns.Core = Core
@@ -118,6 +118,12 @@ function Core:SetupModules()
     getPlayerPosition = function(mapID)
       return ns.Compat:GetPlayerPosition(mapID)
     end,
+    hasNavigationPosition = function(navFrame)
+      return ns.Compat:NavigationHasScreenPosition(navFrame)
+    end,
+    getNavigationDistance = function()
+      return ns.Compat:GetNavigationDistance()
+    end,
   })
 
   ns.Commands:Init({
@@ -130,6 +136,7 @@ function Core:SetupModules()
     screenMarker = ns.ScreenMarker,
     compat = ns.Compat,
     probe = ns.Probe,
+    diagnostics = ns.Diagnostics,
   })
 end
 
@@ -224,6 +231,10 @@ function Core:HandleRuntimeEvent(event)
   if event == "WORLD_MAP_OPEN" or event == "WORLD_MAP_CLOSE" then
     pcall(ns.MapPins.Refresh, ns.MapPins)
     pcall(ns.ScreenMarker.Update, ns.ScreenMarker)
+    if event == "WORLD_MAP_OPEN" then
+      -- 画布可能尚未完成布局；延迟再刷一次，避免首次打开地图时放弃渲染。
+      self:ScheduleRefresh(0.15)
+    end
     return
   end
   if event == "DISPLAY_SIZE_CHANGED" or event == "UI_SCALE_CHANGED" then

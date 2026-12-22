@@ -1,9 +1,11 @@
 -- TaskTrackingSort: 纯排序引擎（无 WoW 帧依赖，可离线单测）
--- 排序键：prio（可选，暴雪特殊置顶） → zone（当前地图 0 / 未判定 1 / 确认外图 2）
+-- 排序键：selected（选中/超级追踪 true 最前） → prio（可选，暴雪特殊置顶）
+--          → zone（当前地图 0 / 未判定 1 / 确认外图 2）
 --          → color（灰1/绿2/黄3/橙4/红5/未知6/disabled7）
 --          → level（难度等级升序，nil 视为无穷） → id（questID 升序，保证全序与确定性）
 --
--- 地区分组永远先于颜色：当前地图（含颜色为灰）整体排在确认外图之前；
+-- 选中（超级追踪）任务始终第一；其余任务地区分组永远先于颜色：
+-- 当前地图（含颜色为灰）整体排在确认外图之前；
 -- 组内颜色顺序为 灰 → 绿 → 黄 → 橙 → 红；未知颜色排在红之后，disabled 最后。
 
 local ADDON_NAME, ns = ...
@@ -22,8 +24,9 @@ SortEngine.DISABLED = 7
 
 local HUGE = math.huge
 
-function SortEngine.MakeKey(zoneRank, colorRank, level, id, prio)
+function SortEngine.MakeKey(zoneRank, colorRank, level, id, prio, selected)
   return {
+    selected = (selected == true),
     prio = tonumber(prio) or 0,
     zone = tonumber(zoneRank) or 0,
     color = tonumber(colorRank) or SortEngine.UNKNOWN,
@@ -37,6 +40,10 @@ function SortEngine.Compare(a, b)
   if a == b then return false end
   if type(a) ~= "table" then return false end
   if type(b) ~= "table" then return true end
+
+  local as = a.selected == true
+  local bs = b.selected == true
+  if as ~= bs then return as end
 
   local ap = tonumber(a.prio) or 0
   local bp = tonumber(b.prio) or 0
@@ -62,7 +69,8 @@ end
 function SortEngine.KeysEqual(a, b)
   if a == b then return true end
   if type(a) ~= "table" or type(b) ~= "table" then return false end
-  return (tonumber(a.prio) or 0) == (tonumber(b.prio) or 0)
+  return (a.selected == true) == (b.selected == true)
+    and (tonumber(a.prio) or 0) == (tonumber(b.prio) or 0)
     and (tonumber(a.zone) or 0) == (tonumber(b.zone) or 0)
     and (tonumber(a.color) or SortEngine.UNKNOWN) == (tonumber(b.color) or SortEngine.UNKNOWN)
     and (tonumber(a.level) or HUGE) == (tonumber(b.level) or HUGE)

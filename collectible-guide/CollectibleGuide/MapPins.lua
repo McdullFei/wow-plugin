@@ -15,6 +15,7 @@ MapPins.enabled = false
 MapPins.options = nil
 MapPins.pins = {}
 MapPins.hooked = false
+MapPins.lastRefresh = nil
 
 local function isFiniteNumber(v)
   return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
@@ -93,7 +94,7 @@ function MapPins:CollectVisible(entries, stateFn, selectedFn, limit)
       end
       local visual = self:ComputePinVisual(entry, state, selected)
       if visual.visible then
-        local item = { entry = entry, visual = visual, selected = selected }
+        local item = { entry = entry, visual = visual, selected = selected, state = state }
         if selected then
           selectedItems[#selectedItems + 1] = item
         elseif max <= 0 or #normalItems < max then
@@ -108,33 +109,41 @@ function MapPins:CollectVisible(entries, stateFn, selectedFn, limit)
   return out
 end
 
-local function getCanvas()
+local function getCanvasWithSource()
   local wmf = WorldMapFrame
-  if type(wmf) ~= "table" and type(wmf) ~= "userdata" then return nil end
+  if type(wmf) ~= "table" and type(wmf) ~= "userdata" then return nil, "none" end
   if type(wmf.GetCanvas) == "function" then
     local ok, canvas = pcall(wmf.GetCanvas, wmf)
-    if ok and canvas then return canvas end
+    if ok and canvas then return canvas, "WorldMapFrame:GetCanvas" end
   end
   local container = wmf.ScrollContainer
-  if container and container.Child then return container.Child end
-  if wmf.Child then return wmf.Child end
-  return nil
+  if container and container.Child then return container.Child, "ScrollContainer.Child" end
+  if wmf.Child then return wmf.Child, "WorldMapFrame.Child" end
+  return nil, "none"
 end
 
-local function getDisplayedMapID()
+local function getCanvas()
+  return (getCanvasWithSource())
+end
+
+local function resolveDisplayedMapID()
   local wmf = WorldMapFrame
   if wmf then
     if type(wmf.GetMapID) == "function" then
       local ok, mapID = pcall(wmf.GetMapID, wmf)
-      if ok and type(mapID) == "number" then return mapID end
+      if ok and type(mapID) == "number" then return mapID, "WorldMapFrame:GetMapID" end
     end
-    if type(wmf.mapID) == "number" then return wmf.mapID end
+    if type(wmf.mapID) == "number" then return wmf.mapID, "WorldMapFrame.mapID" end
   end
   local ok, mapID = pcall(function()
     return C_Map.GetBestMapForUnit("player")
   end)
-  if ok and type(mapID) == "number" then return mapID end
-  return nil
+  if ok and type(mapID) == "number" then return mapID, "C_Map.GetBestMapForUnit" end
+  return nil, "none"
+end
+
+local function getDisplayedMapID()
+  return (resolveDisplayedMapID())
 end
 
 local function hidePin(pin)
@@ -197,39 +206,108 @@ function MapPins:AcquirePin(index)
 end
 
 function MapPins:Refresh()
+  local diag = {
+    enabled = self.enabled,
+    hooked = self.hooked,
+    canvas = false,
+    canvasSource = "none",
+    width = 0,
+    height = 0,
+    scale = 1,
+    mapID = nil,
+    mapSource = "none",
+    entries = 0,
+    visible = 0,
+    rendered = 0,
+    selected = nil,
+    capped = 0,
+    reason = "",
+  }
+  self.lastRefresh = diag
+
   if not self.enabled then
     for index = 1, #self.pins do hidePin(self.pins[index]) end
-    return
+    diag.reason = "disabled"
+    return diag
   end
 
   -- WorldMapFrame 可能晚于插件加载；每次刷新都补一次幂等挂接。
   self:HookMap()
+  diag.hooked = self.hooked
 
-  local canvas = getCanvas()
+  local canvas, canvasSource = getCanvasWithSource()
   local options = self.options
   if not canvas or not options or not options.getEntries then
     for index = 1, #self.pins do hidePin(self.pins[index]) end
-    return
+    diag.reason = "no-canvas"
+    if canvas then diag.reason = "no-options" end
+    return diag
+  end
+  diag.canvas = true
+  diag.canvasSource = canvasSource
+
+  local mapID, mapSource = resolveDisplayedMapID()
+  diag.mapID = mapID
+  diag.mapSource = mapSource
+  if not mapID then
+    for index = 1, #self.pins do hidePin(self.pins[index]) end
+    diag.reason = "no-map"
+    return diag
   end
 
-  local mapID = getDisplayedMapID()
   local entries = {}
-  if mapID and type(options.getEntries) == "function" then
-    local ok, value = pcall(options.getEntries, mapID)
-    if ok and type(value) == "table" then entries = value end
+  local ok, value = pcall(options.getEntries, mapID)
+  if ok and type(value) == "table" then entries = value end
+  diag.entries = #entries
+  if #entries == 0 then
+    for index = 1, #self.pins do hidePin(self.pins[index]) end
+    diag.reason = "no-entries"
+    return diag
   end
 
   local width = canvas:GetWidth() or 0
   local height = canvas:GetHeight() or 0
   local canvasScale = canvas:GetScale() or 1
+  diag.width = width
+  diag.height = height
+  diag.scale = canvasScale
   if width <= 0 or height <= 0 then
     for index = 1, #self.pins do hidePin(self.pins[index]) end
-    return
+    diag.reason = "no-canvas-size"
+    return diag
+  end
+
+  local visibleCandidates = 0
+  for index = 1, #entries do
+    local entry = entries[index]
+    local state = "unknown"
+    if type(options.getState) == "function" then
+      local stateOK, stateValue = pcall(options.getState, entry)
+      if stateOK and type(stateValue) == "string" then state = stateValue end
+    end
+    local selected = false
+    if type(options.isSelected) == "function" then
+      local selectedOK, selectedValue = pcall(options.isSelected, entry)
+      selected = selectedOK and selectedValue == true
+    end
+    if selected and type(entry) == "table" then diag.selected = entry.id end
+    if self:ComputePinVisual(entry, state, selected).visible then
+      visibleCandidates = visibleCandidates + 1
+    end
+  end
+
+  local visible = self:CollectVisible(entries, options.getState, options.isSelected,
+    self.MAX_VISIBLE_PINS)
+  diag.visible = #visible
+  diag.capped = math.max(0, visibleCandidates - #visible)
+  if #visible == 0 then
+    for index = 1, #self.pins do hidePin(self.pins[index]) end
+    diag.reason = "all-hidden"
+    return diag
   end
 
   local used = 0
-  local visible = self:CollectVisible(entries, options.getState, options.isSelected,
-    self.MAX_VISIBLE_PINS)
+  local pinError = nil
   for index = 1, #visible do
     local item = visible[index]
     local entry = item.entry
@@ -239,21 +317,51 @@ function MapPins:Refresh()
       used = used + 1
       local pin = self:AcquirePin(used)
       if pin then
-        pin.entry = entry
-        pin:ClearAllPoints()
-        pin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
-        pin:SetScale(pinScale or 1)
-        pin:SetAlpha(visual.alpha or 1)
-        pin:Show()
-        if pin.texture then
-          pcall(pin.texture.SetAtlas, pin.texture, visual.atlas, true)
-          pcall(pin.texture.SetDesaturated, pin.texture, visual.desaturated)
+        local pinOK, err = pcall(function()
+          pin.entry = entry
+          pin:ClearAllPoints()
+          pin:SetPoint("CENTER", canvas, "TOPLEFT", px, py)
+          pin:SetScale(pinScale or 1)
+          pin:SetAlpha(visual.alpha or 1)
+          pin:Show()
+          if pin.texture then
+            pcall(pin.texture.SetAtlas, pin.texture, visual.atlas, true)
+            pcall(pin.texture.SetDesaturated, pin.texture, visual.desaturated)
+          end
+        end)
+        if not pinOK then
+          used = used - 1
+          pinError = tostring(err)
+          break
         end
+      else
+        pinError = "CreateFrame 不可用"
+        break
       end
     end
   end
 
   for index = used + 1, #self.pins do hidePin(self.pins[index]) end
+  diag.rendered = used
+  if pinError then
+    diag.reason = "pin-error"
+    diag.error = pinError
+  elseif used == 0 then
+    diag.reason = "no-position"
+  elseif used < #visible then
+    diag.reason = "partial-render"
+  else
+    diag.reason = "ok"
+  end
+  return diag
+end
+
+function MapPins:GetDiagnostics()
+  return self.lastRefresh
+end
+
+function MapPins:GetDisplayedMapID()
+  return (resolveDisplayedMapID())
 end
 
 function MapPins:HookMap()
@@ -265,12 +373,22 @@ function MapPins:HookMap()
   if type(hooksecurefunc) == "function" then
     pcall(hooksecurefunc, wmf, "OnShow", refresh)
     pcall(hooksecurefunc, wmf, "OnHide", refresh)
-    pcall(hooksecurefunc, wmf, "OnMapChanged", refresh)
-    pcall(hooksecurefunc, wmf, "OnCanvasScaleChanged", refresh)
+    local methods = { "SetMapID", "SetMap", "SetMapByID", "SetCanvasScale" }
+    for index = 1, #methods do
+      local method = methods[index]
+      if type(wmf[method]) == "function" then
+        pcall(hooksecurefunc, wmf, method, refresh)
+      end
+    end
   end
   if type(wmf.HookScript) == "function" then
-    pcall(wmf.HookScript, wmf, "OnShow", refresh)
-    pcall(wmf.HookScript, wmf, "OnHide", refresh)
+    local scripts = {
+      "OnShow", "OnHide",
+      "OnMapChanged", "OnCanvasScaleChanged", "OnCanvasSizeChanged",
+    }
+    for index = 1, #scripts do
+      pcall(wmf.HookScript, wmf, scripts[index], refresh)
+    end
   end
   self.hooked = true
 end
@@ -291,6 +409,12 @@ end
 function MapPins:Disable()
   self.enabled = false
   for index = 1, #self.pins do hidePin(self.pins[index]) end
+  if type(self.lastRefresh) == "table" then
+    self.lastRefresh.enabled = false
+    self.lastRefresh.reason = "disabled"
+    self.lastRefresh.visible = 0
+    self.lastRefresh.rendered = 0
+  end
 end
 
 return MapPins

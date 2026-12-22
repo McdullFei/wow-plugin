@@ -11,6 +11,12 @@ ScreenMarker.enabled = false
 ScreenMarker.frame = nil
 ScreenMarker.options = nil
 ScreenMarker.accumulator = 0
+ScreenMarker.lastReason = ""
+ScreenMarker.lastState = nil
+ScreenMarker.lastEntryID = nil
+ScreenMarker.lastNavFrame = false
+ScreenMarker.lastHasPosition = false
+ScreenMarker.lastDistance = nil
 
 -- 纯函数：同地图时把地图坐标差转为屏幕方向（y 向上为正）。
 function ScreenMarker:GetFallbackVector(entry, playerX, playerY, currentMapID)
@@ -29,6 +35,53 @@ function ScreenMarker:GetFallbackVector(entry, playerX, playerY, currentMapID)
   return dx, dy
 end
 
+-- 选中后除明确完成/禁用外都应显示；picked/unknown 不再直接隐藏。
+function ScreenMarker:Evaluate(entry, state)
+  if type(entry) ~= "table" then
+    return false, "no-entry"
+  end
+  if state == "done" or state == "disabled" then
+    return false, "state-" .. tostring(state)
+  end
+  return true, "selected"
+end
+
+function ScreenMarker:NavigationHasPosition(navFrame)
+  local options = self.options
+  if options and type(options.hasNavigationPosition) == "function" then
+    local ok, value = pcall(options.hasNavigationPosition, navFrame)
+    if ok then return value == true end
+  end
+  local cn = C_Navigation
+  if type(cn) == "table" and type(cn.HasValidScreenPosition) == "function" then
+    local ok, value = pcall(cn.HasValidScreenPosition)
+    if ok then return value == true end
+  end
+  if navFrame and type(navFrame.HasValidScreenPosition) == "function" then
+    local ok, value = pcall(navFrame.HasValidScreenPosition, navFrame)
+    if ok then return value == true end
+  end
+  return false
+end
+
+function ScreenMarker:GetDiagnostics()
+  local visible = false
+  if self.frame and type(self.frame.IsShown) == "function" then
+    local ok, value = pcall(self.frame.IsShown, self.frame)
+    visible = ok and value == true
+  end
+  return {
+    enabled = self.enabled,
+    visible = visible,
+    reason = self.lastReason,
+    state = self.lastState,
+    entryID = self.lastEntryID,
+    navFrame = self.lastNavFrame,
+    hasPosition = self.lastHasPosition,
+    distance = self.lastDistance,
+  }
+end
+
 local function isWorldMapShown()
   local wmf = WorldMapFrame
   if not wmf or type(wmf.IsShown) ~= "function" then return false end
@@ -43,12 +96,6 @@ local function getNavigationFrame()
   local ok, frame = pcall(C_Navigation.GetFrame)
   if ok then return frame end
   return nil
-end
-
-local function navigationHasPosition(navFrame)
-  if not navFrame or type(navFrame.HasValidScreenPosition) ~= "function" then return false end
-  local ok, value = pcall(navFrame.HasValidScreenPosition, navFrame)
-  return ok and value == true
 end
 
 function ScreenMarker:CreateFrame()
@@ -80,42 +127,54 @@ function ScreenMarker:CreateFrame()
 end
 
 function ScreenMarker:Update()
-  if not self.enabled or not self.frame then return end
-  local options = self.options
-  local entry = options and options.getSelected and options.getSelected() or nil
-  if type(entry) ~= "table" then
-    self.frame:Hide()
+  self.lastReason = ""
+  if not self.enabled or not self.frame then
+    self.lastReason = "disabled"
     return
   end
+  local options = self.options
+  local entry = options and options.getSelected and options.getSelected() or nil
+  self.lastEntryID = type(entry) == "table" and entry.id or nil
 
   local state = "unknown"
   if type(options.getState) == "function" then
     local ok, value = pcall(options.getState, entry)
     if ok and type(value) == "string" then state = value end
   end
-  if state == "done" or state == "picked" or state == "disabled" then
-    self.frame:Hide()
-    return
-  end
-  if state == "unknown" then
+  self.lastState = state
+
+  local show, reason = self:Evaluate(entry, state)
+  if not show then
+    self.lastReason = reason
     self.frame:Hide()
     return
   end
   if isWorldMapShown() then
+    self.lastReason = "world-map-open"
     self.frame:Hide()
     return
   end
 
   local navFrame = getNavigationFrame()
-  if navFrame and navigationHasPosition(navFrame) then
+  self.lastNavFrame = navFrame ~= nil
+  self.lastDistance = nil
+  if type(options.getNavigationDistance) == "function" then
+    local ok, value = pcall(options.getNavigationDistance)
+    if ok then self.lastDistance = tonumber(value) end
+  end
+
+  if self:NavigationHasPosition(navFrame) then
+    self.lastHasPosition = true
     self.frame:ClearAllPoints()
     self.frame:SetPoint("CENTER", navFrame, "CENTER", 0, 0)
     pcall(self.frame.SetRotation, self.frame, 0)
     self.frame:SetAlpha(1)
     if self.frame.beam then self.frame.beam:Show() end
     self.frame:Show()
+    self.lastReason = "navigation-frame"
     return
   end
+  self.lastHasPosition = false
 
   if self.frame.beam then self.frame.beam:Hide() end
 
@@ -131,6 +190,7 @@ function ScreenMarker:Update()
   end
   local dx, dy = self:GetFallbackVector(entry, px, py, mapID)
   if not dx or not dy then
+    self.lastReason = "same-map-or-position-missing"
     self.frame:Hide()
     return
   end
@@ -138,6 +198,7 @@ function ScreenMarker:Update()
   local uiWidth = UIParent:GetWidth() or 0
   local uiHeight = UIParent:GetHeight() or 0
   if uiWidth <= 0 or uiHeight <= 0 then
+    self.lastReason = "no-ui-size"
     self.frame:Hide()
     return
   end
@@ -145,6 +206,7 @@ function ScreenMarker:Update()
   local cy = uiHeight / 2
   local ex, ey, angle = U.ComputeEdgePoint(cx, cy, uiWidth, uiHeight, 70, cx + dx * 1000, cy + dy * 1000)
   if not ex or not ey then
+    self.lastReason = "edge-point-failed"
     self.frame:Hide()
     return
   end
@@ -154,6 +216,7 @@ function ScreenMarker:Update()
   pcall(self.frame.SetRotation, self.frame, (angle or 0) - math.pi / 2)
   self.frame:SetAlpha(1)
   self.frame:Show()
+  self.lastReason = "edge-arrow"
 end
 
 function ScreenMarker:Init(options)
@@ -173,10 +236,12 @@ end
 
 function ScreenMarker:Disable()
   self.enabled = false
+  self.lastReason = "disabled"
   if self.frame then self.frame:Hide() end
 end
 
 function ScreenMarker:Clear()
+  self.lastReason = "cleared"
   if self.frame then self.frame:Hide() end
 end
 

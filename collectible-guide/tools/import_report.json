@@ -1,20 +1,23 @@
 {
   "counts": {
+    "categories": {
+      "questObjects": 463
+    },
     "dataBuild": "1.60.1.71139",
     "dataDate": "2026-12-01",
     "duplicateIds": 0,
     "duplicateRecords": 272,
+    "excludedObjectEntries": 8046,
+    "excludedObjects": 2264,
+    "excludedQuestEntries": 1270,
     "invalidRecords": 0,
     "itemsParsed": 7158,
-    "libraryBooks": 40,
-    "libraryBooksWithCoords": 39,
-    "libraryObjects": 39,
-    "librarySpots": 41,
-    "maps": 53,
-    "objectEntries": 8509,
+    "maps": 29,
+    "objectEntries": 463,
     "objectsParsed": 2571,
     "objectsWithCoords": 2347,
-    "questEntries": 1270,
+    "questEntries": 0,
+    "questObjects": 83,
     "questsParsed": 6029,
     "questsWithArea": 1151,
     "schema": 1,
@@ -28,79 +31,66 @@
       "world"
     ]
   },
-  "library": {
-    "books": 40,
-    "booksWithCoordinates": 39,
-    "missing": [
-      {
-        "itemID": 215824,
-        "name": "A Luddite's Guide to Caring for Your Demonic Pet",
-        "reason": "上游没有该物品的来源对象记录（I 记录），不推断坐标"
-      }
+  "filter": {
+    "categories": {
+      "questObjects": 463
+    },
+    "dropped": "非任务对象、任务 giver/ender、无名对象、图书馆书籍与全部任务区域条目",
+    "itemDrops": "I 记录能识别对象→任务物品来源，但会把图书馆书籍、草药/矿石等非直接任务对象带回，因此本版本不启用",
+    "objectRule": [
+      "Q 字段 9（needs）中的 O 引用才保留",
+      "仅作为 giver/ender 的对象不保留",
+      "无名 Object #<id> 对象不保留"
     ],
-    "objects": 39,
-    "spots": 41
+    "policy": "只保留 Q needs 中 object 目标直接引用的 O 对象",
+    "questAreaEntries": "不生成 wt:q:* 条目；Q 记录仅用于对象关联"
   },
   "output": {
-    "entries": 9779,
+    "entries": 463,
     "path": "CollectibleGuide/DataBuiltin.lua",
-    "sha256": "600e8827290f3d33d8bac124872aa3570bda6733e85c82d7d7dd7b72d893f4da"
+    "sha256": "c510d9fd9e2ac2956c534c1173b8a48da5b2e377f61e0883fc4e8ad944684fc6"
   },
   "samples": {
-    "library": {
+    "arathi": {
+      "category": "quest-object",
       "confidence": "exact",
-      "group": "library-book",
-      "id": "wt:o:386691:1455:757:105",
-      "itemID": 203754,
+      "id": "wt:o:423569:1417:937:713",
+      "itemID": 212347,
       "itemIDs": [
-        203754
+        212347
       ],
       "kind": "object",
-      "label": "Library Book",
-      "mapID": 1455,
-      "objectID": 386691,
+      "label": "Dropped Pouch",
+      "mapID": 1417,
+      "objectID": 423569,
+      "objectiveQuestIDs": [
+        79242
+      ],
       "questIDs": [
-        79091
+        79242
       ],
       "source": "builtin",
-      "x": 75.7,
-      "y": 10.5
+      "x": 93.7,
+      "y": 71.3
     },
     "object": {
+      "category": "quest-object",
       "confidence": "exact",
-      "group": "library-book",
-      "id": "wt:o:441250:1447:207:620",
-      "itemID": 220348,
-      "itemIDs": [
-        220348
-      ],
+      "id": "wt:o:138492:1417:625:338",
       "kind": "object",
-      "label": "Book",
-      "mapID": 1447,
-      "objectID": 441250,
+      "label": "Shards of Myzrael",
+      "mapID": 1417,
+      "objectID": 138492,
+      "objectiveQuestIDs": [
+        656
+      ],
       "questIDs": [
-        81952
+        642,
+        656
       ],
       "source": "builtin",
-      "x": 20.7,
-      "y": 62.0
-    },
-    "quest": {
-      "confidence": "approximate",
-      "id": "wt:q:1050:1420:844:339",
-      "itemIDs": [
-        5536
-      ],
-      "kind": "quest",
-      "label": "Mythology of the Titans",
-      "mapID": 1420,
-      "objectIDs": [
-        19284
-      ],
-      "questID": 1050,
-      "source": "builtin",
-      "x": 84.4,
-      "y": 33.9
+      "x": 62.5,
+      "y": 33.8
     }
   },
   "source": {

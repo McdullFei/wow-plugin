@@ -1,31 +1,41 @@
--- TaskTrackingSort: 默认追踪器接入（A1 源排序主通道 / A2 布局后重锚兜底）
+-- TaskTrackingSort: 默认追踪器接入（A2 布局后视觉重排，唯一通道）
+-- 安全约束（0.1.6）：
+--   1. 不覆盖/改写任何暴雪函数、模块字段与全局变量，也不安装任何 hooksecurefunc；
+--   2. 插件代码绝不进入 Blizzard 的 Update / LayoutContents / EditMode secureexecuterange 调用栈
+--      （实机 0.1.4 升级后 taint 证明连 hook 回调里的 C_Timer.After 调度也不可在安全链路内执行）；
+--   3. 绝不调用 module:MarkDirty / module:Update 或写 module/block 字段（0.1.5 残留 MarkDirty 会
+--      污染 Blizzard 的 dirtyCallback，随后 Update → ShouldShowMawBuffs 访问 secret aura 报错）；
+--   4. 仅通过插件自己的 C_Timer 低频定时器/事件去抖在普通上下文调度视觉重排与视觉恢复原生顺序；
+--   5. 编辑模式期间完全跳过重排/刷新/轮询/恢复，退出后由插件自身定时器恢复；
+--   6. 不读写受保护或 secret 值（不访问 aura 等）。
 local ADDON_NAME, ns = ...
 if type(ns) ~= "table" then ns = {} end
 
 local Adapter = {}
 ns.Adapter = Adapter
 
-Adapter.channel = "none" -- none | A1 | A2
+Adapter.channel = "none" -- none | A2
 Adapter.installed = false
 Adapter.module = nil
-Adapter.origBuildQuestWatchInfos = nil
-Adapter.wrapper = nil
-Adapter.a2Hooked = false
 Adapter.a2Retry = false
 Adapter.a2Module = nil
-Adapter.noA1 = false          -- A1 运行期连续异常后，本会话不再尝试 A1
-Adapter.autoDisabled = false  -- A1/A2 均因运行期异常失效，本会话静默停用
-Adapter.a1Errors = 0
+Adapter.autoDisabled = false
 Adapter.a2Errors = 0
 Adapter.pending = false
 Adapter.lastPulseSig = nil
 Adapter.lastDebugMsg = nil
 Adapter.lastError = nil
 Adapter.warnedNoChannel = false
-Adapter.stats = { a1Calls = 0, a2Calls = 0, sorts = 0, reorders = 0, errors = 0 }
+Adapter.stats = { a2Calls = 0, reorders = 0, errors = 0 }
 Adapter.zonePollStarted = false
 Adapter.zonePollMode = nil -- timer | update
 Adapter.zonePollInterval = 1.5
+Adapter.restoreNativeOnExit = false
+Adapter.restoreRetry = false
+Adapter.visualWatchStarted = false
+Adapter.visualWatchMode = nil -- timer
+Adapter.visualWatchInterval = 0.5
+Adapter.editModeWasActive = false
 
 local function safeCall(fn, ...)
   if type(fn) ~= "function" then return nil end
@@ -52,6 +62,7 @@ local function objectInEditMode(obj)
   return obj.isInEditMode == true or obj.editModeActive == true
 end
 
+-- 只读检测编辑模式（不访问任何受保护/secret 数据）。
 local function isEditModeActive()
   if objectInEditMode(_G.EditModeManagerFrame) then return true end
   if objectInEditMode(_G.ObjectiveTrackerFrame) then return true end
@@ -63,7 +74,7 @@ local function isEditModeActive()
 end
 
 ----------------------------------------------------------------
--- 模块发现
+-- 模块发现（只读）
 ----------------------------------------------------------------
 
 local function looksLikeQuestModule(m)
@@ -109,21 +120,8 @@ function Adapter:FindModule()
 end
 
 ----------------------------------------------------------------
--- A1：包装 BuildQuestWatchInfos（源排序）
+-- 任务优先级与调试
 ----------------------------------------------------------------
-
-function Adapter:ExtractQuestID(info)
-  if type(info) ~= "table" then return nil end
-  local quest = info.quest
-  if type(quest) == "table" and type(quest.GetID) == "function" then
-    local ok, id = pcall(quest.GetID, quest)
-    if ok and type(id) == "number" and id > 0 then return id end
-  end
-  if type(info.questID) == "number" and info.questID > 0 then return info.questID end
-  if type(info.questId) == "number" and info.questId > 0 then return info.questId end
-  if type(quest) == "number" and quest > 0 then return quest end
-  return nil
-end
 
 function Adapter:GetQuestObjectPriority(quest)
   if type(quest) ~= "table" then return nil end
@@ -154,7 +152,7 @@ function Adapter:DebugSorted(items)
     local qid = item.questID or 0
     local key = item.key
     local title = (ns.QuestData and ns.QuestData:GetTitle(qid)) or ("q" .. tostring(qid))
-    parts[#parts + 1] = string.format("%s(z%s,c%s,l%s)", title, tostring(key.zone), tostring(key.color), tostring(key.level))
+    parts[#parts + 1] = string.format("%s(z%s,c%s,l%s%s)", title, tostring(key.zone), tostring(key.color), tostring(key.level), key.selected and ",sel" or "")
   end
   local msg = table.concat(parts, " → ")
   if msg ~= self.lastDebugMsg then
@@ -163,284 +161,579 @@ function Adapter:DebugSorted(items)
   end
 end
 
-function Adapter:SortInfos(infos)
+----------------------------------------------------------------
+-- 依赖检测与安全锚点
+----------------------------------------------------------------
+
+-- 依赖检测：frame 是否直接/间接锚定到 ancestor（避免重锚形成依赖环）
+function Adapter:IsFrameDependent(frame, ancestor)
+  if type(frame) ~= "table" or type(ancestor) ~= "table" then return false end
+  if frame == ancestor then return true end
+
+  local seen = {}
+  local function walk(f, depth)
+    if type(f) ~= "table" then return false end
+    if f == ancestor then return true end
+    if depth > 64 or seen[f] then return false end
+    seen[f] = true
+    if type(f.GetNumPoints) == "function" and type(f.GetPoint) == "function" then
+      local ok, n = pcall(f.GetNumPoints, f)
+      n = tonumber(n) or 0
+      if ok then
+        for i = 1, n do
+          local okPoint, _, relativeTo = pcall(f.GetPoint, f, i)
+          if okPoint and relativeTo ~= nil then
+            if relativeTo == ancestor then return true end
+            if walk(relativeTo, depth + 1) then return true end
+          end
+        end
+      end
+    end
+    return false
+  end
+
+  return walk(frame, 0)
+end
+
+function Adapter:WouldCreateAnchorCycle(block, anchor)
+  if type(block) ~= "table" or type(anchor) ~= "table" then return false end
+  if block == anchor then return true end
+  return self:IsFrameDependent(anchor, block)
+end
+
+local function getFramePoint(frame, pointName)
+  if type(frame) ~= "table" then return nil end
+  if type(frame.GetNumPoints) ~= "function" or type(frame.GetPoint) ~= "function" then return nil end
+  local ok, n = pcall(frame.GetNumPoints, frame)
+  n = tonumber(n) or 0
+  if not ok then return nil end
+  for i = 1, n do
+    local okPoint, p, rel, relP, x, y = pcall(frame.GetPoint, frame, i)
+    if okPoint and p == pointName then
+      return rel, relP, x, y
+    end
+  end
+  return nil
+end
+
+-- 检查当前视觉锚点（仅 TOP 点）是否已经满足期望顺序；满足时跳过 ClearAllPoints/SetPoint，
+-- 避免重复回调/重复调用造成无谓的锚点抖动与重排计数增长。
+function Adapter:HasDesiredAnchors(module, blocks)
+  if type(module) ~= "table" or type(blocks) ~= "table" or #blocks < 1 then return false end
+  local contentsFrame = module.ContentsFrame
+  if type(contentsFrame) ~= "table" then return false end
+  local fromHeaderOffsetY = tonumber(module.fromHeaderOffsetY) or -10
+  local fromBlockOffsetY = tonumber(module.fromBlockOffsetY) or -10
+
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    if type(blk) ~= "table" then return false end
+    local anchor = (i == 1) and contentsFrame or blocks[i - 1]
+    local expectedRelP = (i == 1) and "TOP" or "BOTTOM"
+    local expectedY = (i == 1) and fromHeaderOffsetY or fromBlockOffsetY
+    local rel, relP, x, y = getFramePoint(blk, "TOP")
+    if rel ~= anchor or relP ~= expectedRelP then return false end
+    if (tonumber(x) or 0) ~= 0 or tonumber(y) ~= expectedY then return false end
+  end
+  return true
+end
+
+function Adapter:AnchorBlockSafely(module, block, anchor, relativePoint, offsetY)
+  if type(block) ~= "table" or type(block.SetPoint) ~= "function" then
+    self.lastError = "块缺少 SetPoint，无法重锚"
+    return false
+  end
+  local blockOffsetX = tonumber(module.blockOffsetX) or 20
+  local leftX = tonumber(block.offsetX) or blockOffsetX
+
+  local ok, err = pcall(block.SetPoint, block, "TOP", anchor, relativePoint, 0, offsetY)
+  if not ok then
+    self.lastError = tostring(err)
+    return false
+  end
+  ok, err = pcall(block.SetPoint, block, "LEFT", leftX, 0)
+  if not ok then
+    self.lastError = tostring(err)
+    return false
+  end
+  if not block.fixedWidth then
+    ok, err = pcall(block.SetPoint, block, "RIGHT")
+    if not ok then
+      self.lastError = tostring(err)
+      return false
+    end
+  end
+  return true
+end
+
+function Adapter:RunReorderGuarded(module)
+  if isEditModeActive() then return false end
+  local ok, err = pcall(Adapter.ReorderBlocks, Adapter, module)
+  if ok then
+    self.a2Errors = 0
+    return true
+  end
+  noteError(err)
+  self.a2Errors = self.a2Errors + 1
+  if self.a2Errors >= 3 and not self.autoDisabled then
+    self.autoDisabled = true
+    self.channel = "none"
+    self.installed = false
+    ns:Print("A2 通道连续异常，已静默停用排序（原生追踪不受影响）")
+  end
+  return false
+end
+
+function Adapter:ScheduleReorderRetry(module, delay)
+  if isEditModeActive() then return false end
+  if self.a2Retry then return false end
+  if type(module) ~= "table" then return false end
+  if self.channel ~= "A2" or self.autoDisabled or not (ns.db and ns.db.enabled) then
+    return false
+  end
+  delay = tonumber(delay)
+  if not delay or delay < 0 then delay = 0.2 end
+  if type(C_Timer) ~= "table" or type(C_Timer.After) ~= "function" then
+    return false
+  end
+
+  self.a2Retry = true
+  local function retry()
+    self.a2Retry = false
+    if isEditModeActive() then return end
+    if self.channel ~= "A2" or self.autoDisabled then return end
+    if not (ns.db and ns.db.enabled) then return end
+    if module ~= self.module then return end
+    Adapter:RunReorderGuarded(module)
+  end
+
+  local ok = pcall(C_Timer.After, delay, retry)
+  if not ok then
+    self.a2Retry = false
+    return false
+  end
+  return true
+end
+
+----------------------------------------------------------------
+-- A2：布局后视觉重锚（不改块链、不改模块字段）
+----------------------------------------------------------------
+
+-- 只在下一帧执行；只读取原生 firstBlock/nextBlock 链，仅调整视觉锚点。
+function Adapter:ReorderBlocks(module)
+  if isEditModeActive() then return false end
+  if type(module) ~= "table" or self.channel ~= "A2" then return false end
+  if self.autoDisabled or not (ns.db and ns.db.enabled) then return false end
+  self.stats.a2Calls = self.stats.a2Calls + 1
+
+  local blocks = {}
+  local seen = {}
+  local cursor = module.firstBlock
+  while type(cursor) == "table" do
+    if seen[cursor] or #blocks >= 200 then
+      return false
+    end
+    seen[cursor] = true
+    blocks[#blocks + 1] = cursor
+    cursor = cursor.nextBlock
+  end
+  if #blocks < 2 then return false end
+
+  local sliding = false
+  if type(module.IsSliding) == "function" then
+    local ok, v = pcall(module.IsSliding, module)
+    sliding = (ok and v) and true or false
+  end
+  if not sliding then
+    sliding = module.sliding == true or module.isSliding == true
+  end
+  if not sliding then
+    for i = 1, #blocks do
+      local blk = blocks[i]
+      local blockSliding = false
+      if type(blk.IsSliding) == "function" then
+        local ok, v = pcall(blk.IsSliding, blk)
+        blockSliding = (ok and v) and true or false
+      end
+      if not blockSliding then
+        blockSliding = blk.slideInfo ~= nil or blk.sliding == true or blk.isSliding == true
+      end
+      if blockSliding then
+        sliding = true
+        break
+      end
+    end
+  end
+  -- 滑动动画中不重锚，避免任务块抖动；结束后再重试。
+  if sliding then
+    self:ScheduleReorderRetry(module, 0.2)
+    return false
+  end
+
+  -- cached 块布局期间不重锚（否则与 Blizzard 缓存顺序/CheckCachedBlocks 冲突）。
+  -- 注意 cachedOrderList 在 RemoveBlockFromCache 后、下一次 BeginLayout 前可能残留旧表；
+  -- 只有 numCachedBlocks>0 或列表中仍有 cached=true 的块时才视为缓存中。
+  local hasActiveCache = (tonumber(module.numCachedBlocks) or 0) > 0
+  if not hasActiveCache then
+    local cacheOrder = module.cachedOrderList
+    if type(cacheOrder) == "table" then
+      for i = 1, #cacheOrder do
+        local item = cacheOrder[i]
+        if type(item) == "table" and item.cached then
+          hasActiveCache = true
+          break
+        end
+      end
+    end
+  end
+  if hasActiveCache then
+    self:ScheduleReorderRetry(module, 0.2)
+    return false
+  end
+
   local engine = ns.SortEngine
   local qd = ns.QuestData
-  if type(engine) ~= "table" or type(qd) ~= "table" or type(infos) ~= "table" then return false end
-  if #infos < 2 then return false end
-
-  self.stats.a1Calls = self.stats.a1Calls + 1
+  if type(engine) ~= "table" or type(qd) ~= "table" then return false end
   local respectPrio = ns.db and ns.db.respectBlizzardTopPriority
 
-  local decorated = {}
-  for i = 1, #infos do
-    local info = infos[i]
-    local qid = self:ExtractQuestID(info)
+  local classified = {}
+  local questItems = {}
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    local qid = tonumber(blk.id)
     local key
     if qid then
       local ok, k = pcall(qd.BuildKey, qd, qid)
       if ok and type(k) == "table" then
         key = k
         if respectPrio then
-          local prio = self:GetQuestObjectPriority(type(info) == "table" and info.quest or nil)
-          if prio then key.prio = prio end
-        end
-      end
-    end
-    if not key then
-      -- 不可判定条目：归入“未判定”地区组，保留相对顺序，不压过已确认本图任务
-      key = engine.MakeKey(1, engine.UNKNOWN, nil, i)
-    end
-    decorated[i] = { info = info, key = key, questID = qid, index = i }
-  end
-
-  table.sort(decorated, function(a, b)
-    if engine.Compare(a.key, b.key) then return true end
-    if engine.Compare(b.key, a.key) then return false end
-    return a.index < b.index
-  end)
-
-  local changed = false
-  for i = 1, #decorated do
-    local old = infos[i]
-    local new = decorated[i].info
-    if old ~= new then changed = true end
-    infos[i] = new
-  end
-
-  if changed then
-    self.stats.sorts = self.stats.sorts + 1
-    self:DebugSorted(decorated)
-  end
-  return true
-end
-
-function Adapter:InstallA1(module)
-  local orig = module and module.BuildQuestWatchInfos
-  if type(orig) ~= "function" then return false end
-
-  local wrapper
-  wrapper = function(selfModule, ...)
-    if not (ns.db and ns.db.enabled) then
-      return orig(selfModule, ...)
-    end
-    local infos = orig(selfModule, ...)
-    if type(infos) == "table" and #infos > 1 then
-      local ok, err = pcall(Adapter.SortInfos, Adapter, infos)
-      if ok then
-        Adapter.a1Errors = 0
-      else
-        noteError(err)
-        Adapter.a1Errors = Adapter.a1Errors + 1
-        if Adapter.a1Errors >= 3 then
-          Adapter:DemoteA1()
-        end
-      end
-    end
-    return infos
-  end
-
-  local ok = pcall(function() module.BuildQuestWatchInfos = wrapper end)
-  if not ok then return false end
-
-  self.origBuildQuestWatchInfos = orig
-  self.wrapper = wrapper
-  return true
-end
-
-----------------------------------------------------------------
--- A2：布局后按块链重锚（兜底）
-----------------------------------------------------------------
-
-function Adapter:AnchorFallback(module, block, anchor)
-  if type(block) ~= "table" or type(block.ClearAllPoints) ~= "function" then return end
-  if type(anchor) ~= "table" then anchor = module end
-  if type(anchor) ~= "table" then return end
-
-  local blockOffsetX = tonumber(module.blockOffsetX) or 20
-  local fromHeaderOffsetY = tonumber(module.fromHeaderOffsetY) or -10
-  local fromBlockOffsetY = tonumber(module.fromBlockOffsetY) or -10
-  local offsetY = (module.header and anchor == module.header) and fromHeaderOffsetY or fromBlockOffsetY
-
-  pcall(block.ClearAllPoints, block)
-  pcall(block.SetPoint, block, "TOP", anchor, "BOTTOM", 0, offsetY)
-  pcall(block.SetPoint, block, "LEFT", anchor, "LEFT", blockOffsetX, 0)
-  pcall(block.SetPoint, block, "RIGHT", anchor, "RIGHT", -blockOffsetX, 0)
-end
-
-function Adapter:ScheduleReorderRetry(module, delay)
-  if self.a2Retry then return end
-  self.a2Retry = true
-  delay = tonumber(delay) or 0.2
-
-  local function retry()
-    self.a2Retry = false
-    if self.channel ~= "A2" then return end
-    if not (ns.db and ns.db.enabled) then return end
-    pcall(Adapter.ReorderBlocks, Adapter, module)
-  end
-
-  if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
-    if not pcall(C_Timer.After, delay, retry) then
-      self.a2Retry = false
-    end
-  else
-    self.a2Retry = false
-  end
-end
-
-function Adapter:ReorderBlocks(module)
-  if not module or self.channel ~= "A2" then return end
-  self.stats.a2Calls = self.stats.a2Calls + 1
-
-  local blocks = {}
-  local cursor = module.firstBlock
-  local guard = 0
-  while type(cursor) == "table" and guard < 200 do
-    guard = guard + 1
-    blocks[#blocks + 1] = cursor
-    cursor = cursor.nextBlock
-  end
-  if #blocks < 2 then return end
-
-  local sliding = false
-  if type(module.IsSliding) == "function" then
-    local ok, v = pcall(module.IsSliding, module)
-    sliding = (ok and v) and true or false
-  else
-    sliding = module.sliding == true or module.isSliding == true
-  end
-  -- 滑动动画/编辑模式中不重锚，避免任务块抖动；动画结束后再重试。
-  if sliding or isEditModeActive() then
-    self:ScheduleReorderRetry(module, sliding and 0.2 or 0.5)
-    return
-  end
-
-  local engine = ns.SortEngine
-  local qd = ns.QuestData
-  if type(engine) ~= "table" then return end
-  local respectPrio = ns.db and ns.db.respectBlizzardTopPriority
-
-  local decorated = {}
-  local anyClassified = false
-  for i = 1, #blocks do
-    local blk = blocks[i]
-    local qid = tonumber(blk.id)
-    local key
-    if qid and qd then
-      local ok, k = pcall(qd.BuildKey, qd, qid)
-      if ok and type(k) == "table" then
-        key = k
-        anyClassified = true
-        if respectPrio then
           local prio = self:GetQuestObjectPriorityByID(qid)
           if prio then key.prio = prio end
         end
       end
     end
-    if not key then
-      key = engine.MakeKey(1, engine.UNKNOWN, nil, i)
+    if key then
+      classified[i] = true
+      questItems[#questItems + 1] = { block = blk, key = key, questID = qid, index = i }
     end
-    decorated[i] = { block = blk, key = key, questID = qid, index = i }
   end
-  if not anyClassified then return end
+  if #questItems < 2 then return false end
 
-  table.sort(decorated, function(a, b)
+  table.sort(questItems, function(a, b)
     if engine.Compare(a.key, b.key) then return true end
     if engine.Compare(b.key, a.key) then return false end
     return a.index < b.index
   end)
 
+  -- 非任务块（如 AutoQuestPopUp 字符串 id）固定在原槽位，任务块按排序结果填入其余槽位。
+  local newOrder = {}
+  local questCursor = 1
+  for i = 1, #blocks do
+    if classified[i] then
+      newOrder[i] = questItems[questCursor].block
+      questCursor = questCursor + 1
+    else
+      newOrder[i] = blocks[i]
+    end
+  end
+
   local changed = false
-  for i = 1, #decorated do
-    if decorated[i].block ~= blocks[i] then
+  for i = 1, #blocks do
+    if newOrder[i] ~= blocks[i] then
       changed = true
       break
     end
   end
-  if not changed then return end
+  if not changed then return true end
 
-  local anchorMethod = module.AnchorBlock
-  local header = module.header
-  for i = 1, #decorated do
-    local blk = decorated[i].block
-    local prev = decorated[i - 1] and decorated[i - 1].block or nil
-    local nextBlock = decorated[i + 1] and decorated[i + 1].block or nil
-    blk.prevBlock = prev
-    blk.nextBlock = nextBlock
-
-    local anchor = prev or header
-    local anchored = false
-    if type(anchorMethod) == "function" and anchor then
-      local ok = pcall(anchorMethod, module, blk, anchor)
-      anchored = ok
-    end
-    if not anchored then
-      self:AnchorFallback(module, blk, anchor)
+  local contentsFrame = module.ContentsFrame
+  if type(contentsFrame) ~= "table" then
+    self.lastError = "ContentsFrame 不可用，跳过重排"
+    return false
+  end
+  for i = 1, #newOrder do
+    local blk = newOrder[i]
+    if type(blk) ~= "table" or type(blk.ClearAllPoints) ~= "function" or type(blk.SetPoint) ~= "function" then
+      self.lastError = "块缺少 ClearAllPoints/SetPoint，跳过重排"
+      return false
     end
   end
-  module.firstBlock = decorated[1].block
-  module.lastBlock = decorated[#decorated].block
+
+  -- 已处于期望视觉顺序时直接返回，避免重复 ClearAllPoints/SetPoint 与计数增长。
+  if self:HasDesiredAnchors(module, newOrder) then
+    return true
+  end
+
+  -- 先统一清理所有块锚点，消除旧依赖，再做环锚检测/重锚。
+  for i = 1, #newOrder do
+    local blk = newOrder[i]
+    local ok, err = pcall(blk.ClearAllPoints, blk)
+    if not ok then
+      noteError(err)
+      return false
+    end
+  end
+
+  local fromHeaderOffsetY = tonumber(module.fromHeaderOffsetY) or -10
+  local fromBlockOffsetY = tonumber(module.fromBlockOffsetY) or -10
+  for i = 1, #newOrder do
+    local blk = newOrder[i]
+    local anchor, relativePoint, offsetY
+    if i == 1 then
+      anchor = contentsFrame
+      relativePoint = "TOP"
+      offsetY = fromHeaderOffsetY
+    else
+      anchor = newOrder[i - 1]
+      relativePoint = "BOTTOM"
+      offsetY = fromBlockOffsetY
+    end
+    if self:WouldCreateAnchorCycle(blk, anchor) then
+      self.lastError = string.format("拒绝环锚：块 %s 锚到 %s 会形成依赖环",
+        tostring(blk.id), tostring(type(anchor) == "table" and anchor.id or anchor))
+      return false
+    end
+    local ok, err = self:AnchorBlockSafely(module, blk, anchor, relativePoint, offsetY)
+    if not ok then
+      noteError(err or self.lastError or "AnchorBlockSafely 失败")
+      return false
+    end
+  end
+
+  -- 仅视觉重锚：不写 blk.prevBlock/nextBlock，也不写 module.firstBlock/lastBlock。
   self.stats.reorders = self.stats.reorders + 1
 
   if ns.db and ns.db.debug then
-    self:DebugSorted(decorated)
+    self:DebugSorted(questItems)
   end
+  return true
 end
 
-function Adapter:InstallA2(module)
-  if type(hooksecurefunc) ~= "function" then return false end
-  if type(module) ~= "table" or type(module.Update) ~= "function" then return false end
-  if type(module.AnchorBlock) ~= "function" and type(module.LayoutBlock) ~= "function" then return false end
+-- 纯视觉恢复暴雪原生顺序（0.1.6）：
+-- 只读取 module.firstBlock → nextBlock 链并按该链重新锚定各块的 TOP/LEFT/RIGHT，
+-- 不调用 module:MarkDirty / module:Update，不写任何 module/block 字段，不增长 reorders。
+-- 返回 true 表示已处于原生顺序或恢复完成；false 表示编辑模式/滑动/缓存/异常需后续重试。
+function Adapter:RestoreNativeVisualOrder(module)
+  if isEditModeActive() then
+    self.restoreNativeOnExit = true
+    return false
+  end
+  if type(module) ~= "table" then return false end
+  if self.autoDisabled or not self.installed or self.channel ~= "A2" then return true end
 
-  local ok = pcall(hooksecurefunc, module, "Update", function()
-    if not (ns.db and ns.db.enabled) then return end
-    if Adapter.autoDisabled then return end
-    local okRun, err = pcall(Adapter.ReorderBlocks, Adapter, module)
-    if okRun then
-      Adapter.a2Errors = 0
-    else
-      noteError(err)
-      Adapter.a2Errors = Adapter.a2Errors + 1
-      if Adapter.a2Errors >= 3 and not Adapter.autoDisabled then
-        Adapter.autoDisabled = true
-        Adapter.channel = "none"
-        Adapter.installed = false
-        ns:Print("A2 通道连续异常，已静默停用排序（原生追踪不受影响）")
+  local blocks = {}
+  local seen = {}
+  local cursor = module.firstBlock
+  while type(cursor) == "table" do
+    if seen[cursor] or #blocks >= 200 then
+      self.lastError = "原生块链损坏，跳过恢复原生顺序"
+      return false
+    end
+    seen[cursor] = true
+    blocks[#blocks + 1] = cursor
+    cursor = cursor.nextBlock
+  end
+  if #blocks < 2 then return true end
+
+  local sliding = false
+  if type(module.IsSliding) == "function" then
+    local okSlide, v = pcall(module.IsSliding, module)
+    if okSlide and v then sliding = true end
+  end
+  if module.sliding or module.isSliding then sliding = true end
+  if not sliding then
+    for i = 1, #blocks do
+      local blk = blocks[i]
+      if type(blk) == "table" then
+        if type(blk.IsSliding) == "function" then
+          local okSlide, v = pcall(blk.IsSliding, blk)
+          if okSlide and v then sliding = true; break end
+        end
+        if blk.slideInfo or blk.sliding or blk.isSliding then sliding = true; break end
       end
     end
-  end)
-  if not ok then return false end
+  end
+  if sliding then
+    self:ScheduleRestoreRetry(0.2)
+    return false
+  end
 
-  self.a2Hooked = true
+  local hasActiveCache = (tonumber(module.numCachedBlocks) or 0) > 0
+  if not hasActiveCache and type(module.cachedOrderList) == "table" then
+    for i = 1, #module.cachedOrderList do
+      local item = module.cachedOrderList[i]
+      if type(item) == "table" and item.cached then hasActiveCache = true; break end
+    end
+  end
+  if hasActiveCache then
+    self:ScheduleRestoreRetry(0.2)
+    return false
+  end
+
+  local contentsFrame = module.ContentsFrame
+  if type(contentsFrame) ~= "table" then
+    self.lastError = "ContentsFrame 不可用，跳过恢复原生顺序"
+    return false
+  end
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    if type(blk) ~= "table" or type(blk.ClearAllPoints) ~= "function" or type(blk.SetPoint) ~= "function" then
+      self.lastError = "块缺少 ClearAllPoints/SetPoint，跳过恢复原生顺序"
+      return false
+    end
+  end
+
+  if self:HasDesiredAnchors(module, blocks) then
+    return true
+  end
+
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    local ok, err = pcall(blk.ClearAllPoints, blk)
+    if not ok then
+      noteError(err)
+      return false
+    end
+  end
+
+  local fromHeaderOffsetY = tonumber(module.fromHeaderOffsetY) or -10
+  local fromBlockOffsetY = tonumber(module.fromBlockOffsetY) or -10
+  for i = 1, #blocks do
+    local blk = blocks[i]
+    local anchor, relativePoint, offsetY
+    if i == 1 then
+      anchor = contentsFrame
+      relativePoint = "TOP"
+      offsetY = fromHeaderOffsetY
+    else
+      anchor = blocks[i - 1]
+      relativePoint = "BOTTOM"
+      offsetY = fromBlockOffsetY
+    end
+    if self:WouldCreateAnchorCycle(blk, anchor) then
+      self.lastError = string.format("拒绝环锚：恢复原生顺序时块 %s 锚到 %s 会形成依赖环",
+        tostring(blk.id), tostring(type(anchor) == "table" and anchor.id or anchor))
+      return false
+    end
+    local ok, err = self:AnchorBlockSafely(module, blk, anchor, relativePoint, offsetY)
+    if not ok then
+      noteError(err or self.lastError or "AnchorBlockSafely 失败")
+      return false
+    end
+  end
+  return true
+end
+
+-- 恢复原生顺序遇到滑动/缓存时延迟重试（仅插件自身定时器，普通上下文）。
+function Adapter:ScheduleRestoreRetry(delay)
+  if isEditModeActive() then
+    self.restoreNativeOnExit = true
+    return false
+  end
+  if self.restoreRetry then return false end
+  if ns.db and ns.db.enabled then return false end
+  if self.channel ~= "A2" or self.autoDisabled or not self.installed then return false end
+  delay = tonumber(delay)
+  if not delay or delay < 0 then delay = 0.2 end
+  if type(C_Timer) ~= "table" or type(C_Timer.After) ~= "function" then return false end
+  self.restoreRetry = true
+  local function retry()
+    self.restoreRetry = false
+    if isEditModeActive() then
+      self.restoreNativeOnExit = true
+      return
+    end
+    if ns.db and ns.db.enabled then return end
+    if self.channel ~= "A2" or self.autoDisabled or not self.installed then return end
+    local module = self.module
+    if type(module) ~= "table" then return end
+    local ok, restored = pcall(Adapter.RestoreNativeVisualOrder, Adapter, module)
+    if not ok then
+      noteError(restored)
+    elseif restored then
+      Adapter.restoreNativeOnExit = false
+    end
+  end
+  local ok = pcall(C_Timer.After, delay, retry)
+  if not ok then
+    self.restoreRetry = false
+    return false
+  end
+  return true
+end
+
+-- A2 接入本身不触碰模块方法：不调用/不 hook module.Update，只记录模块引用。
+function Adapter:InstallA2(module)
+  if type(module) ~= "table" or type(module.Update) ~= "function" then return false end
+  if type(module.AnchorBlock) ~= "function" and type(module.LayoutBlock) ~= "function" then return false end
+  if type(C_Timer) ~= "table" or type(C_Timer.After) ~= "function" then return false end
+  if self.a2Module == module then return true end
   self.a2Module = module
   return true
 end
 
--- A1 运行期连续异常：恢复原生方法并尝试切到 A2（§2.3 自动降级）
-function Adapter:DemoteA1()
-  if self.channel ~= "A1" then return end
-  local module = self.module
-  self.noA1 = true
-  self.a1Errors = 0
-  if module and type(self.origBuildQuestWatchInfos) == "function" then
-    pcall(function() module.BuildQuestWatchInfos = self.origBuildQuestWatchInfos end)
-  end
-  self.wrapper = nil
-  self.installed = false
-  self.channel = "none"
-  ns:Print("A1 通道连续异常，已恢复原生方法，尝试 A2 兜底")
+----------------------------------------------------------------
+-- 插件自身布局同步：只由插件自己的定时器/事件在普通上下文调用
+----------------------------------------------------------------
 
-  local function retry()
-    if ns.db and ns.db.enabled and not Adapter.autoDisabled then
-      pcall(Adapter.TryInstall, Adapter, "demote-A1")
+-- 每个 tick 只调度一次下一帧（delay=0）重排；重排前会做视觉幂等/次序检测。
+-- 绝不在本函数内修改 Blizzard 帧或调用 Blizzard 的 Update 链路。
+function Adapter:TickVisualWatch()
+  local editing = isEditModeActive()
+  if editing then
+    self.editModeWasActive = true
+    return false
+  end
+  if self.editModeWasActive then
+    self.editModeWasActive = false
+  end
+
+  if self.channel ~= "A2" or self.autoDisabled or not self.installed then return false end
+  local module = self.module
+  if type(module) ~= "table" then return false end
+
+  if not (ns.db and ns.db.enabled) then
+    if self.restoreNativeOnExit and not self.restoreRetry then
+      local ok, restored = pcall(self.RestoreNativeVisualOrder, self, module)
+      if not ok then
+        noteError(restored)
+      elseif restored then
+        self.restoreNativeOnExit = false
+      end
+    end
+    return false
+  end
+
+  self.restoreNativeOnExit = false
+  if self.pending or self.a2Retry then return false end
+  return self:ScheduleReorderRetry(module, 0)
+end
+
+function Adapter:StartVisualWatch()
+  if self.visualWatchStarted then return true end
+  if type(C_Timer) ~= "table" or type(C_Timer.After) ~= "function" then return false end
+  self.visualWatchStarted = true
+  self.visualWatchMode = "timer"
+
+  local function tick()
+    if not self.visualWatchStarted then return end
+    pcall(Adapter.TickVisualWatch, Adapter)
+    if self.visualWatchMode ~= "timer" then return end
+    if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+      if not pcall(C_Timer.After, Adapter.visualWatchInterval, tick) then
+        Adapter.visualWatchStarted = false
+      end
+    else
+      Adapter.visualWatchStarted = false
     end
   end
-  if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
-    pcall(C_Timer.After, 0.2, retry)
-  else
-    retry()
+
+  if not pcall(C_Timer.After, self.visualWatchInterval, tick) then
+    self.visualWatchStarted = false
+    self.visualWatchMode = nil
+    return false
   end
+  return true
 end
 
 ----------------------------------------------------------------
@@ -449,7 +742,10 @@ end
 
 function Adapter:TryInstall(reason)
   if self.autoDisabled then return false end
-  if self.installed then return true end
+  if self.installed then
+    self:StartVisualWatch()
+    return true
+  end
   if not (ns.db and ns.db.enabled) then return false end
 
   local module, source = self:FindModule()
@@ -463,24 +759,13 @@ function Adapter:TryInstall(reason)
   self.module = module
   self.moduleSource = source
 
-  if not self.noA1 and type(module.BuildQuestWatchInfos) == "function" then
-    if self:InstallA1(module) then
-      self.channel = "A1"
-      self.installed = true
-      self.warnedNoChannel = false
-      ns:Print("已接入默认任务追踪器（A1 源排序通道）")
-      self.lastPulseSig = nil
-      self:RequestRefresh("install-A1")
-      return true
-    end
-  end
-
   if self:InstallA2(module) then
     self.channel = "A2"
     self.installed = true
     self.warnedNoChannel = false
-    ns:Print("已接入默认任务追踪器（A2 布局后重锚兜底通道）")
+    ns:Print("已接入默认任务追踪器（A2 布局后视觉重排，无暴雪函数 hook）")
     self.lastPulseSig = nil
+    self:StartVisualWatch()
     self:RequestRefresh("install-A2")
     return true
   end
@@ -488,49 +773,51 @@ function Adapter:TryInstall(reason)
   self.channel = "none"
   if not self.warnedNoChannel then
     self.warnedNoChannel = true
-    ns:Print("警告：已找到任务追踪器，但无可用接入点（A1/A2 均不可用），本次会话停用排序")
+    ns:Print("警告：已找到任务追踪器，但无法安全接入（C_Timer 不可用或模块结构不符），本次会话停用排序")
   end
   return false
 end
 
 function Adapter:RequestRefresh(reason)
-  if self.pending then return end
+  if isEditModeActive() then return false end
+  if self.pending then return false end
+  if not (ns.db and ns.db.enabled) then return false end
   self.pending = true
 
   local function run()
     self.pending = false
-    if not (ns.db and ns.db.enabled) then return end
+    local ok, err = pcall(function()
+      if isEditModeActive() then return end
+      if not (ns.db and ns.db.enabled) then return end
 
-    if not self.installed then
-      self:TryInstall(reason or "refresh")
-    end
-    if not self.installed then return end
+      if not self.installed then
+        self:TryInstall(reason or "refresh")
+      end
+      if not self.installed then return end
 
-    local qd = ns.QuestData
-    local sig = qd and qd:QuickSignature() or nil
-    if sig ~= self.lastPulseSig then
-      self.lastPulseSig = sig
-      local module = self.module
-      if module then
-        if type(module.MarkDirty) == "function" then
-          local ok, err = pcall(module.MarkDirty, module)
-          if not ok then noteError(err) end
-        elseif type(module.Update) == "function" then
-          pcall(module.Update, module)
+      local qd = ns.QuestData
+      local sig = qd and qd:QuickSignature() or nil
+      if sig ~= self.lastPulseSig then
+        self.lastPulseSig = sig
+        local module = self.module
+        if module then
+          self:ScheduleReorderRetry(module, 0)
         end
       end
-    end
+    end)
+    if not ok then noteError(err) end
   end
-
   if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
     pcall(C_Timer.After, 0.2, run)
   else
     run()
   end
+  return true
 end
 
 -- 轻量周期检查：只比较 C_Map.GetBestMapForUnit，变化时才去抖重排。
 function Adapter:CheckMapChange()
+  if isEditModeActive() then return false end
   local qd = ns.QuestData
   if not qd or type(qd.PollMapChange) ~= "function" then return false end
   local changed = qd:PollMapChange()
@@ -590,27 +877,44 @@ function Adapter:SetEnabled(enabled)
   ns.db.enabled = enabled
   if TaskTrackingSortDB then TaskTrackingSortDB.enabled = enabled end
 
+  local editing = isEditModeActive()
   if enabled then
     self.autoDisabled = false
-    self.a1Errors = 0
     self.a2Errors = 0
     self.lastPulseSig = nil
-    -- 若 A2 钩子已存在（曾运行异常停用），直接复用，避免重复 hook
-    if self.a2Hooked and self.a2Module then
+    self.restoreNativeOnExit = false
+    -- 复用已接入模块；不安装任何 hook
+    if self.a2Module then
       self.module = self.a2Module
       self.channel = "A2"
       self.installed = true
     else
       self:TryInstall("enable")
     end
+    self:StartVisualWatch()
     self:StartZonePoll()
-    self:RequestRefresh("enable")
-    ns:Print("已启用排序")
+    if editing then
+      ns:Print("已启用排序（编辑模式中，重排将在退出编辑模式后生效）")
+    else
+      self:RequestRefresh("enable")
+      ns:Print("已启用排序")
+    end
   else
-    ns:Print("已停用排序，恢复暴雪原生顺序")
-    local module = self.module
-    if module and type(module.MarkDirty) == "function" then
-      pcall(module.MarkDirty, module)
+    if editing then
+      self.restoreNativeOnExit = true
+      ns:Print("已停用排序（编辑模式中，退出后恢复暴雪原生顺序）")
+    else
+      self.restoreNativeOnExit = false
+      ns:Print("已停用排序，恢复暴雪原生顺序")
+      local module = self.module
+      if module then
+        local ok, restored = pcall(self.RestoreNativeVisualOrder, self, module)
+        if not ok then
+          noteError(restored)
+        elseif not restored and self.restoreRetry then
+          self.restoreNativeOnExit = true
+        end
+      end
     end
   end
 end
@@ -620,22 +924,24 @@ end
 ----------------------------------------------------------------
 
 local function channelText(channel)
-  if channel == "A1" then return "A1（源排序：BuildQuestWatchInfos）" end
-  if channel == "A2" then return "A2（布局后重锚兜底）" end
+  if channel == "A2" then return "A2（布局后视觉重排，不改暴雪函数与块链）" end
   return "未接入"
 end
 
 function Adapter:PrintStatus()
   local enabledText = (ns.db and ns.db.enabled) and "|cff20ff20启用|r" or "|cffff2020停用|r"
   ns:Print("状态：" .. enabledText)
+  ns:Print("编辑模式：" .. (isEditModeActive() and "是（排序已暂停）" or "否"))
   ns:Print("通道：" .. channelText(self.channel))
-  ns:Print(string.format("区域轮询：%s（间隔 %ss）",
+  ns:Print(string.format("区域轮询：%s（间隔 %ss）；视觉同步：%s（间隔 %ss）",
     self.zonePollStarted and "运行中" or "未启动",
-    tostring(self.zonePollInterval or 1.5)))
-  ns:Print(string.format("模块：%s（来源：%s）；计数：A1=%d A2=%d 重排=%d 错误=%d",
+    tostring(self.zonePollInterval or 1.5),
+    self.visualWatchStarted and "运行中" or "未启动",
+    tostring(self.visualWatchInterval or 0.5)))
+  ns:Print(string.format("模块：%s（来源：%s）；计数：A2=%d 重排=%d 错误=%d",
     self.module and "已找到" or "未找到",
     tostring(self.moduleSource or "-"),
-    self.stats.a1Calls, self.stats.a2Calls, self.stats.reorders, self.stats.errors))
+    self.stats.a2Calls, self.stats.reorders, self.stats.errors))
 
   if ns.QuestData then
     local ctx = ns.QuestData:EnsureFresh()
@@ -670,8 +976,9 @@ function Adapter:PrintVerify()
         if type(qid) == "number" then
           local key = qd:BuildKey(qid)
           if key then
-            ns:Print(string.format("  #%d q%d z%s c%s lv%s %s",
+            ns:Print(string.format("  #%d q%d z%s c%s lv%s%s %s",
               i, qid, tostring(key.zone), tostring(key.color), tostring(key.level),
+              key.selected and " sel=1" or "",
               tostring(qd:GetTitle(qid) or "")))
           end
         end

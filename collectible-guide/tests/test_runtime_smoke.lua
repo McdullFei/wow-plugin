@@ -216,6 +216,7 @@ loadAddon("CollectibleGuide/Util.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/Data.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/Store.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/Progress.lua", PREAMBLE, MOCK_VALUES)
+loadAddon("CollectibleGuide/Diagnostics.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/Nav.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/MapPins.lua", PREAMBLE, MOCK_VALUES)
 loadAddon("CollectibleGuide/ScreenMarker.lua", PREAMBLE, MOCK_VALUES)
@@ -237,6 +238,17 @@ check(type(ns.charDB.completed) == "table", "角色完成表已创建")
 check(ns.Store:GetCurrentCharacter() == "Realm|Hero", "角色键")
 check(type(mockSlash["COLLECTIBLEGUIDE"]) == "function", "斜杠命令已注册")
 check(#messages > 0, "初始化有提示输出")
+
+-- 世界地图打开时既立即刷新，也延迟重试，避免画布尚未完成布局就放弃。
+local refreshCalls = 0
+local realRefresh = ns.MapPins.Refresh
+ns.MapPins.Refresh = function(...)
+  refreshCalls = refreshCalls + 1
+  return realRefresh(...)
+end
+onEvent(frame, "WORLD_MAP_OPEN")
+check(refreshCalls >= 2, "WORLD_MAP_OPEN 立即刷新并延迟重试")
+ns.MapPins.Refresh = realRefresh
 
 local function run(message)
   mockSlash["COLLECTIBLEGUIDE"](message)
@@ -350,12 +362,76 @@ check(env.waypoint and env.waypoint.mapID == 50, "内置条目 clear 恢复原�
 -- 真实 DataBuiltin 与 Core 提供者集成
 ----------------------------------------------------------------
 loadAddon("CollectibleGuide/DataBuiltin.lua", PREAMBLE, MOCK_VALUES)
-check(#ns.Data:GetBuiltin() == 9779, "DataBuiltin 条目数")
-local realBuiltin = ns.Data:GetBuiltinByID("wt:o:386691:1455:757:105")
+check(#ns.Data:GetBuiltin() == 463, "DataBuiltin 任务目标条目数")
+local realBuiltin = ns.Data:GetBuiltinByID("wt:o:138492:1417:625:338")
 check(realBuiltin ~= nil, "DataBuiltin 样本存在")
 check(ns.Store:GetEntry(realBuiltin.id) == realBuiltin, "Core 提供者读取内置样本")
 check(ns.Store:GetState(realBuiltin) == "available", "内置样本状态可指引")
-check(#ns.Store:GetAllEntries({ mapID = 1455 }) > 0, "Core 地图提供者读取内置样本")
+check(#ns.Store:GetAllEntries({ mapID = 1417 }) > 0, "Core 地图提供者读取内置样本")
+
+----------------------------------------------------------------
+-- 0.2.3 诊断与兜底：状态 / 任务日志匹配 / 任务名查找 / 最近目标
+----------------------------------------------------------------
+local diagEntry = {
+  id = "builtin:diag:1",
+  source = "builtin",
+  mapID = 100,
+  x = 30,
+  y = 60,
+  label = "Diag Target",
+  confidence = "exact",
+  kind = "object",
+  questIDs = { 11 },
+  objectiveQuestIDs = { 11 },
+}
+ns.Data:SetBuiltin({ diagEntry })
+
+local diagStart = #messages
+local function diagOutput()
+  local parts = {}
+  for index = diagStart + 1, #messages do
+    parts[#parts + 1] = messages[index]
+  end
+  return table.concat(parts, "\n")
+end
+local function contains(text, needle)
+  return string.find(text, needle, 1, true) ~= nil
+end
+
+run("status")
+local statusText = diagOutput()
+check(contains(statusText, "当前地图：100"), "status 输出当前地图")
+check(contains(statusText, "任务日志：1 个"), "status 输出任务日志数")
+check(contains(statusText, "Q11 测试任务"), "status 输出任务名")
+check(contains(statusText, "收录 1 条"), "status 输出任务收录数")
+check(contains(statusText, "最近目标：Diag Target"), "status 输出最近目标")
+check(contains(statusText, "地图 Pin："), "status 输出 Pin 诊断")
+check(contains(statusText, "屏幕提示："), "status 输出屏幕诊断")
+
+diagStart = #messages
+run("find 测试任务")
+local findText = diagOutput()
+check(contains(findText, "Q11 测试任务"), "find 按任务名匹配任务")
+check(contains(findText, "Diag Target"), "find 按条目名列出目标")
+
+diagStart = #messages
+run("find 585")
+local missingText = diagOutput()
+check(contains(missingText, "任务 585"), "find 按任务 ID 查询")
+check(contains(missingText, "收录 0 条"), "find 明确无覆盖任务")
+check(contains(missingText, "/cg here"), "find 给出补点兜底")
+
+diagStart = #messages
+run("near")
+local nearText = diagOutput()
+check(contains(nearText, "Diag Target"), "near 列出最近目标")
+check(contains(nearText, "15.8%"), "near 输出距离")
+
+diagStart = #messages
+run("scan")
+local scanText = diagOutput()
+check(contains(scanText, "Q 11 测试任务"), "scan 输出任务名")
+check(contains(scanText, "收录：1 条"), "scan 按 questIDs 匹配条目")
 
 print(string.format("Runtime smoke tests: %d checks, %d failures", checks, failures))
 os.exit(failures == 0 and 0 or 1)

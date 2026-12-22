@@ -95,6 +95,7 @@ local function selectedP7(entry) return entry.id == "p7" end
 local capped = M:CollectVisible(pool, stateOf, selectedP7, 3)
 check(#capped == 4, "上限 3 + 选中 1")
 check(capped[1].entry.id == "p7" and capped[1].selected == true, "选中项优先且不受上限限制")
+check(capped[1].state == "available", "可见项保留状态")
 local sawDone = false
 for index = 1, #capped do
   if capped[index].entry.id == "p1" then sawDone = true end
@@ -144,6 +145,47 @@ ex, ey, angle = U.ComputeEdgePoint(500, 400, 1000, 800, 50, 500, 800)
 check(near(ex, 500) and near(ey, 750) and near(angle, math.pi / 2), "上边缘")
 
 ----------------------------------------------------------------
+-- 屏幕提示状态判定：选中后除完成/禁用外都应显示
+----------------------------------------------------------------
+local show
+show = S:Evaluate({ id = "s1" }, "available")
+check(show == true, "可拾取状态显示")
+show = S:Evaluate({ id = "s2" }, "picked")
+check(show == true, "已拾取但选中仍显示")
+show = S:Evaluate({ id = "s3" }, "unknown")
+check(show == true, "未知状态选中仍显示")
+show = S:Evaluate({ id = "s4" }, "done")
+check(show == false, "已完成不显示")
+show = S:Evaluate({ id = "s5" }, "disabled")
+check(show == false, "已禁用不显示")
+show = S:Evaluate(nil, "available")
+check(show == false, "未选中不显示")
+
+S.lastReason = "test-reason"
+local screenDiag = S:GetDiagnostics()
+check(screenDiag.reason == "test-reason", "屏幕诊断记录原因")
+
+-- 导航位置判定优先使用注入回调，保证与 Compat 的 pcall 行为一致。
+S.options = { hasNavigationPosition = function() return true end }
+check(S:NavigationHasPosition(nil) == true, "注入回调判定有屏幕位置")
+S.options = { hasNavigationPosition = function() return false end }
+check(S:NavigationHasPosition(nil) == false, "注入回调判定无屏幕位置")
+S.options = nil
+
+----------------------------------------------------------------
+-- Pin 诊断：未打开地图/停用时的原因
+----------------------------------------------------------------
+M.enabled = true
+local pinDiag = M:Refresh()
+check(type(pinDiag) == "table", "Refresh 返回诊断表")
+check(pinDiag.enabled == true, "Pin 诊断记录启用状态")
+check(pinDiag.reason == "no-canvas", "无画布时诊断原因")
+check(M:GetDiagnostics().reason == "no-canvas", "GetDiagnostics 返回最近一次刷新")
+M.enabled = false
+local disabledDiag = M:Refresh()
+check(disabledDiag.reason == "disabled", "停用时诊断原因")
+
+----------------------------------------------------------------
 -- 地图钩子重试：WorldMapFrame 晚加载时，Refresh 仍尝试重挂
 ----------------------------------------------------------------
 local hookCalls = 0
@@ -154,6 +196,102 @@ M:Refresh()
 check(hookCalls == 1, "Refresh 重试挂地图钩子")
 M.HookMap = originalHookMap
 M.enabled = false
+
+----------------------------------------------------------------
+-- MapPins 成功渲染路径：画布、地图 ID、过滤 done、真实 Pin 数
+----------------------------------------------------------------
+local pinNs = {}
+local function loadPinAddon(path, wmf, createFrame)
+  local source = assert(readsource(path))
+  local preamble = "local WorldMapFrame, CreateFrame, hooksecurefunc = select(3, ...)\n"
+  local chunk = assert(compilesource(preamble .. source, "@" .. path))
+  chunk("CollectibleGuide", pinNs, wmf, createFrame)
+end
+
+local function newTexture()
+  local texture = {}
+  function texture:SetAllPoints() end
+  function texture:SetAtlas() end
+  function texture:SetDesaturated() end
+  return texture
+end
+
+local function newPin()
+  local pin = { shown = false }
+  function pin:SetSize() end
+  function pin:SetFrameStrata() end
+  function pin:SetFrameLevel() end
+  function pin:CreateTexture() return newTexture() end
+  function pin:RegisterForClicks() end
+  function pin:SetScript(name, fn) self.scripts = self.scripts or {}; self.scripts[name] = fn end
+  function pin:ClearAllPoints() end
+  function pin:SetPoint(_, _, _, x, y) self.x = x; self.y = y end
+  function pin:SetScale(value) self.scale = value end
+  function pin:SetAlpha(value) self.alpha = value end
+  function pin:Show() self.shown = true end
+  function pin:Hide() self.shown = false end
+  return pin
+end
+
+local canvas = {
+  width = 1000,
+  height = 800,
+  scale = 1,
+}
+function canvas:GetWidth() return self.width end
+function canvas:GetHeight() return self.height end
+function canvas:GetScale() return self.scale end
+function canvas:GetFrameStrata() return "MEDIUM" end
+function canvas:GetFrameLevel() return 1 end
+
+local mockWMF = {
+  GetCanvas = function() return canvas end,
+  GetMapID = function() return 100 end,
+}
+
+loadPinAddon("CollectibleGuide/Util.lua", mockWMF, function() return newPin() end)
+loadPinAddon("CollectibleGuide/MapPins.lua", mockWMF, function() return newPin() end)
+local PM = assert(pinNs.MapPins, "第二份 MapPins 未加载")
+PM:Init({
+  getEntries = function(mapID)
+    if mapID ~= 100 then return {} end
+    return {
+      { id = "a", mapID = 100, x = 10, y = 20, label = "A" },
+      { id = "b", mapID = 100, x = 90, y = 80, label = "B" },
+    }
+  end,
+  getState = function(entry) return entry.id == "b" and "done" or "available" end,
+  isSelected = function(entry) return entry.id == "a" end,
+})
+PM.enabled = true
+local okDiag = PM:Refresh()
+check(okDiag.reason == "ok", "有画布时 Pin 刷新成功")
+check(okDiag.canvas == true and okDiag.canvasSource == "WorldMapFrame:GetCanvas", "诊断画布来源")
+check(okDiag.mapID == 100 and okDiag.mapSource == "WorldMapFrame:GetMapID", "诊断地图来源")
+check(okDiag.entries == 2 and okDiag.visible == 1 and okDiag.rendered == 1, "done 条目不渲染")
+check(okDiag.selected == "a", "诊断记录选中项")
+check(PM.pins[1] and PM.pins[1].shown == true, "Pin 实际显示")
+check(PM.pins[1] and PM.pins[1].alpha == 1, "选中 Pin 不透明")
+PM:Disable()
+check(PM:GetDiagnostics().reason == "disabled", "Disable 更新诊断")
+
+----------------------------------------------------------------
+-- 地图钩子：OnShow/OnHide 与画布变化的脚本都要挂接
+----------------------------------------------------------------
+local hookedScripts = {}
+local hookWMF = {
+  HookScript = function(_, name) hookedScripts[#hookedScripts + 1] = name end,
+}
+loadPinAddon("CollectibleGuide/Util.lua", hookWMF, function() return newPin() end)
+loadPinAddon("CollectibleGuide/MapPins.lua", hookWMF, function() return newPin() end)
+local HM = assert(pinNs.MapPins, "钩子 MapPins 未加载")
+HM:HookMap()
+local scriptSet = {}
+for index = 1, #hookedScripts do scriptSet[hookedScripts[index]] = true end
+check(scriptSet.OnShow == true and scriptSet.OnHide == true, "挂接地图显示/隐藏")
+check(scriptSet.OnMapChanged == true, "挂接地图切换")
+check(scriptSet.OnCanvasScaleChanged == true, "挂接画布缩放")
+check(scriptSet.OnCanvasSizeChanged == true, "挂接画布尺寸变化")
 
 print(string.format("Map/Screen math tests: %d checks, %d failures", checks, failures))
 os.exit(failures == 0 and 0 or 1)

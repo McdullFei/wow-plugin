@@ -60,6 +60,7 @@ function Compat:Probe()
   caps.mapBestUnit = type(cm) == "table" and isFunction(cm.GetBestMapForUnit)
   caps.mapInfo = type(cm) == "table" and isFunction(cm.GetMapInfo)
   caps.taskQuestZoneID = type(ct) == "table" and isFunction(ct.GetQuestZoneID)
+  caps.superTrackQuestID = type(C_SuperTrack) == "table" and isFunction(C_SuperTrack.GetSuperTrackedQuestID)
 
   caps.unitEffectiveLevel = isFunction(UnitEffectiveLevel)
   caps.unitQuestTrivialLevelRange = isFunction(UnitQuestTrivialLevelRange)
@@ -81,12 +82,13 @@ end
 function Compat:Summary()
   local c = self:GetCaps()
   local function yn(v) if v then return "有" end return "无" end
-  return string.format("build=%s 颜色血统=%s 地图API=%s/%s 任务本图API=%s/%s 难度API=%s 观察API=%s 手柄钩子=%s",
+  return string.format("build=%s 颜色血统=%s 地图API=%s/%s 任务本图API=%s/%s 难度API=%s 观察API=%s 超追踪API=%s 手柄钩子=%s",
     tostring(c.build or 0), tostring(c.colorScheme or "?"),
     yn(c.mapBestUnit), yn(c.mapInfo),
     yn(c.questIsOnMap), yn(c.getQuestLogInfo and c.getLogIndexForQuestID),
     yn(c.getQuestDifficultyLevel),
     yn(c.getNumQuestWatches and c.getQuestIDForQuestWatchIndex),
+    yn(c.superTrackQuestID),
     yn(c.hooksecurefunc))
 end
 
@@ -103,6 +105,7 @@ function Compat:PrintReport()
     { "C_QuestLog.GetQuestsOnMap", c.getQuestsOnMap and "可用" or "缺失" },
     { "GetQuestUiMapID", c.getQuestUiMapID and "可用" or "缺失" },
     { "C_TaskQuest.GetQuestZoneID", c.taskQuestZoneID and "可用" or "缺失" },
+    { "C_SuperTrack.GetSuperTrackedQuestID", c.superTrackQuestID and "可用" or "缺失" },
     { "C_QuestLog.GetQuestDifficultyLevel", c.getQuestDifficultyLevel and "可用" or "缺失" },
     { "GetQuestDifficultyColor", c.getQuestDifficultyColor and "可用" or "缺失" },
     { "QuestDifficultyColors", c.questDifficultyColors and "可用" or "缺失" },

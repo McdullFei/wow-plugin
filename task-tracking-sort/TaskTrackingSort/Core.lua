@@ -3,7 +3,7 @@ local ADDON_NAME, ns = ...
 if type(ns) ~= "table" then ns = {} end
 
 ns.name = ADDON_NAME or "TaskTrackingSort"
-ns.version = "0.1.2"
+ns.version = "0.1.6"
 ns.PREFIX = "|cff33ff99TaskTrackingSort|r"
 
 local defaults = {
@@ -78,6 +78,7 @@ local QUEST_EVENTS = {
   "QUEST_ACCEPTED",
   "QUEST_REMOVED",
   "QUEST_WATCH_LIST_CHANGED",
+  "SUPER_TRACKING_CHANGED",
 }
 local ZONE_EVENTS = {
   "ZONE_CHANGED_NEW_AREA",
@@ -97,7 +98,9 @@ for i = 1, #ZONE_EVENTS do registerSafe(pump, ZONE_EVENTS[i]) end
 registerSafe(pump, "ADDON_LOADED")
 registerSafe(pump, "PLAYER_LOGIN")
 
-pump:SetScript("OnEvent", function(_, event, arg1)
+ns.lastEventError = nil
+
+local function handleEvent(event, arg1)
   if event == "ADDON_LOADED" then
     if arg1 == ns.name then
       InitDB()
@@ -119,6 +122,7 @@ pump:SetScript("OnEvent", function(_, event, arg1)
     if ns.Adapter then
       ns.Adapter:TryInstall("PLAYER_LOGIN")
       -- 跨区移动不一定触发区域事件，启动低频地图轮询作为补充。
+      if ns.Adapter.StartVisualWatch then ns.Adapter:StartVisualWatch() end
       ns.Adapter:StartZonePoll()
     end
     ns:Print("v" .. ns.version .. " 已加载（/tts help 查看命令）")
@@ -136,12 +140,31 @@ pump:SetScript("OnEvent", function(_, event, arg1)
     return
   end
 
+  if event == "SUPER_TRACKING_CHANGED" then
+    if ns.QuestData then ns.QuestData:MarkStale() end
+    if ns.Adapter then ns.Adapter:RequestRefresh("SUPER_TRACKING_CHANGED") end
+    return
+  end
+
   if event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS"
     or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_LEVEL_UP" then
     if ns.QuestData then ns.QuestData:MarkStale() end
     if ns.Adapter then
       ns.Adapter:TryInstall(event)
       ns.Adapter:RequestRefresh(event)
+    end
+  end
+end
+
+-- 事件处理统一 pcall 兜底：即使插件侧或临时异常也不向客户端抛错弹窗。
+pump:SetScript("OnEvent", function(_, event, arg1)
+  local ok, err = pcall(handleEvent, event, arg1)
+  if ok then
+    ns.lastEventError = nil
+  else
+    ns.lastEventError = tostring(err)
+    if ns.db and ns.db.debug then
+      ns:Print("事件处理异常（已捕获）：" .. tostring(err))
     end
   end
 end)

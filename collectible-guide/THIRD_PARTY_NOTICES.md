@@ -1,7 +1,8 @@
 # 第三方来源与许可证声明
 
-CollectibleGuide 0.2.0 内置的 `CollectibleGuide/DataBuiltin.lua` 由
-`tools/import_waypointtracker.py` 从 Waypoint Tracker 1.6.0 的数据包转换而来。
+CollectibleGuide 0.2.3 内置的 `CollectibleGuide/DataBuiltin.lua` 由
+`tools/import_waypointtracker.py` 从 Waypoint Tracker 1.6.0 的数据包转换而来
+（0.2.3 的内置数据与 0.2.2 相同，未新增或改动上游数据）。
 本文件记录上游来源、版本、许可证、必须保留的署名，以及本次转换所做的修改。
 
 CollectibleGuide 本身及本仓库生成的派生数据以 **GNU General Public License v3.0**
@@ -38,8 +39,6 @@ GPL-3.0（含第 7(b) 条署名附加条款），以及 QuestieDB（GPL-3.0）�
 - `WaypointTracker_Data/Curated.lua`（store `att`、`att-source-recovery-v2`）
 - `WaypointTracker_Data/Forever.lua`（store `community`）
 - `WaypointTracker_Data/ReferenceData.lua`（store `pfquest-references`）
-- `WaypointTracker_Data/Items_enUS.lua`（仅用于识别描述中含
-  `library's collection` 的图书馆书籍）
 
 没有导入以下内容：插件运行时代码、训练师/路线/邮箱/传送数据、`Sources*.lua`、
 `Names*.lua`、`RouteSeeds.lua`、`Client.lua`、`Trainers.lua`、其他语言物品文件，
@@ -49,25 +48,36 @@ CollectibleGuide 运行时也不依赖 Waypoint Tracker。
 ### 记录类型与转换
 
 - `O`（object）：保留对象 ID、名称、所有 `map:x,y` 坐标点。
-- `Q`（quest）：保留任务 ID、标题、区域 `map:x,y` 坐标。
-- `I`（item）：保留物品 ID 与来源对象关联，用于对象条目的 `itemID`/`itemIDs`。
+- `Q`（quest）：解析任务 ID、标题与 giver/ender/needs 关联；只有字段 9（`needs`）
+  中作为 object 目标直接引用的 `O` 对象才会生成条目，并写入
+  `objectiveQuestIDs`；giver/ender 及任务区域不生成条目。
+- `I`（item）：只保留物品 ID 与来源对象关联，用于对象条目的 `itemID`/`itemIDs`
+  元数据；**不用物品来源扩展条目**（会将图书馆书籍、草药/矿石等非直接任务对象
+  带回），也不用于拾取物分类。
 - `N` / `M` / `C`：未导入。
 - 上游坐标为 0–1000（0.1% 单位），转换为插件使用的 0–100（除以 10）。
-- 条目 ID 形如 `wt:o:<objectID>:<mapID>:<x>:<y>` 与
-  `wt:q:<questID>:<mapID>:<x>:<y>`，坐标段保留上游整数，便于回溯。
-- 同名对象/任务跨 store 去重：坐标取并集；名称/标题按
+- 条目 ID 形如 `wt:o:<objectID>:<mapID>:<x>:<y>`，坐标段保留上游整数，便于回溯。
+  0.2.1 起不再生成 `wt:q:*` 条目，0.2.2 起只生成任务目标 `wt:o:*` 条目，
+  0.2.3 未改动数据。
+- 0.2.3 仍未导入上游旧版合并库 `Data.lua`（旧 vanilla zone ID，如荆棘谷
+  zone 33）。因此只在旧库有坐标、四个现代 store 没有 O 记录的任务目标（例如
+  Q585「奈兹里奥克」引用的 O2891/O2892/O2893）不会出现在内置库；0.2.3 通过
+  `/cg find` / `/cg status` 明确提示这种数据缺口，由用户 `/cg here` 现场补点。
+- 同名对象跨 store 去重：坐标取并集；名称按
   `community > att > att-source-recovery-v2 > world > pfquest-references` 取非空值。
 - 对象条目的 `itemIDs` 来自 `I` 记录的 `O<id>` 来源引用；仅当恰好一个物品时写入
-  单值 `itemID`。任务条目的 `itemIDs` / `objectIDs` 来自 `Q` 记录的
-  giver/ender/needs 引用，仅作关联元数据。
-- 描述含 `library's collection` 的物品标记为图书馆书籍；对应对象条目写入
-  `group = "library-book"`。上游 40 本此类书籍中，39 本有直接来源对象坐标，
-  共 39 个对象、41 个坐标点；`215824`（A Luddite's Guide to Caring for Your
-  Demonic Pet）在上游没有 `I` 来源对象记录，因此不推断坐标、不写入条目。
-- 名称/标题为空时使用 `Object #<id>` / `Quest #<id>` 作为显示名；不修改上游名称。
-- 生成的 0.2.0 数据统计：对象记录 2571 个 ID（2347 个有坐标，8509 个坐标点），
-  任务记录 6029 个 ID（1151 个有区域，1270 个区域点），物品 7158 个 ID，
-  覆盖 53 张地图；重复 ID 0。
+  单值 `itemID`。`questIDs` 来自 `Q` 记录的 giver/ender/needs 引用，仅作关联元数据。
+- **任务目标过滤（0.2.2 起，0.2.3 沿用）**：WTL1 的 `O` 记录没有显式子类型，唯一可靠的任务语义
+  是 `Q` 记录字段 9（`needs`）。只有在该字段中以 `O` 引用的对象才保留；仅出现在
+  giver（字段 4）/ ender（字段 5）中的对象不保留；任务区域（字段 6）不生成任何
+  条目。无名 `Object #<id>` 对象不保留。草药/矿石、宝箱、书籍、信件/卷轴与图书馆
+  书籍不再作为分类保留；若某个草药/矿石/书籍本身被任务 `needs` 直接引用为 object
+  目标，则按 `quest-object` 保留（以任务为准）。
+- 生成的 0.2.3 数据统计（与 0.2.2 相同）：对象记录 2571 个 ID（2347 个有坐标，上游 8509 个坐标
+  点）；过滤后保留 83 个任务目标对象、463 个内置条目，剔除 2264 个对象
+  （8046 个坐标点）；任务记录 6029 个 ID（1151 个有区域）解析但不生成条目，
+  剔除 1270 个区域点；物品 7158 个 ID（仅元数据）；覆盖 29 张地图；重复 ID 0。
+  分类条目数：`quest-object` 463。
 - 未写入游戏客户端安装目录；运行时不联网、不写文件，只使用客户端标准的
   `SavedVariables`。
 

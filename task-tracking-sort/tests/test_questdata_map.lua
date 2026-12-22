@@ -54,6 +54,7 @@ local logIndexes = {}
 local infoByIndex = {}
 local getQuestsOnMapResult = {}
 local difficultyLevels = {}
+local superTrackedQuestID = nil
 
 local colorTables = {
   grey = { r = 0.6, g = 0.6, b = 0.6 },
@@ -125,6 +126,16 @@ C_TaskQuest = {
   end,
 }
 
+local function newSuperTrackMock()
+  return {
+    GetSuperTrackedQuestID = function()
+      if superTrackedQuestID == "error" then error("mock super track failure") end
+      return superTrackedQuestID
+    end,
+  }
+end
+C_SuperTrack = newSuperTrackMock()
+
 GetQuestLogTitle = function(index)
   return unpack(legacyRows[index] or {})
 end
@@ -148,6 +159,7 @@ local function probeCaps()
   caps.taskQuestZoneID = type(C_TaskQuest) == "table" and type(C_TaskQuest.GetQuestZoneID) == "function"
   caps.getQuestDifficultyLevel = type(C_QuestLog.GetQuestDifficultyLevel) == "function"
   caps.getQuestDifficultyColor = type(GetQuestDifficultyColor) == "function"
+  caps.superTrackQuestID = type(C_SuperTrack) == "table" and type(C_SuperTrack.GetSuperTrackedQuestID) == "function"
   caps.colorScheme = "modern"
   ns.Compat.caps = caps
 end
@@ -162,6 +174,8 @@ local function reset()
   infoByIndex = {}
   getQuestsOnMapResult = {}
   difficultyLevels = {}
+  superTrackedQuestID = nil
+  C_SuperTrack = newSuperTrackMock()
 
   C_QuestLog.GetQuestsOnMap = function()
     return getQuestsOnMapResult
@@ -432,6 +446,11 @@ if type(QD.GetCurrentMapID) == "function" and type(QD.PollMapChange) == "functio
   check(QD:GetCurrentMapID() == 100, "获取当前地图 ID")
 
   local sig100 = QD:QuickSignature()
+  local sigBeforeSuper = QD:QuickSignature()
+  superTrackedQuestID = 90
+  local sigWithSuper = QD:QuickSignature()
+  check(sigWithSuper ~= sigBeforeSuper, "超追踪任务变化会改变快速签名")
+  superTrackedQuestID = nil
   check(not QD:PollMapChange(), "首次轮询只建立基线")
   QD.stale = false
   check(not QD:PollMapChange(), "同地图不触发")
@@ -455,7 +474,7 @@ if type(QD.GetCurrentMapID) == "function" and type(QD.PollMapChange) == "functio
 end
 
 ----------------------------------------------------------------
--- 11) 区域轮询接入：地图变化触发 RequestRefresh 并在去抖后 MarkDirty
+-- 11) 区域轮询接入：地图变化触发 RequestRefresh，去抖后只调度视觉重排、绝不 MarkDirty
 ----------------------------------------------------------------
 reset()
 currentMapID = 100
@@ -467,54 +486,70 @@ QD.lastPolledMapID = nil
 local Adapter = assert(ns.Adapter, "TrackerAdapter 未加载")
 ns.db = { enabled = true, debug = false }
 Adapter.installed = true
-Adapter.channel = "A1"
+Adapter.channel = "A2"
 Adapter.autoDisabled = false
+Adapter.a2Retry = false
+Adapter.a2Errors = 0
 Adapter.pending = false
+Adapter.stats = { a2Calls = 0, reorders = 0, errors = 0 }
 Adapter.lastPulseSig = QD:QuickSignature()
 Adapter.zonePollStarted = false
 local dirtyCount = 0
 Adapter.module = { MarkDirty = function() dirtyCount = dirtyCount + 1 end }
 
-local scheduled = nil
+local scheduled = {}
 local pollTick = nil
 C_Timer = {
   After = function(delay, fn)
     if delay == 1.5 then
       pollTick = fn
     else
-      scheduled = fn
+      local key = tostring(delay)
+      scheduled[key] = scheduled[key] or {}
+      table.insert(scheduled[key], fn)
     end
     return true
   end,
 }
-local function flushTimer()
-  local fn = scheduled
-  scheduled = nil
-  if fn then fn() end
+local function pending(delay)
+  local list = scheduled[tostring(delay)]
+  return list and #list or 0
+end
+local function flushTimer(delay)
+  local key = tostring(delay)
+  local list = scheduled[key]
+  scheduled[key] = {}
+  if not list then return 0 end
+  for i = 1, #list do list[i]() end
+  return #list
 end
 
 check(type(Adapter.CheckMapChange) == "function", "Adapter:CheckMapChange 存在")
 check(type(Adapter.StartZonePoll) == "function", "Adapter:StartZonePoll 存在")
 if type(Adapter.CheckMapChange) == "function" and type(Adapter.StartZonePoll) == "function" then
   check(not Adapter:CheckMapChange(), "首次检查只建立轮询基线")
-  check(not scheduled, "同地图不安排重排")
+  check(pending(0) == 0 and pending(0.2) == 0, "同地图不安排重排")
 
   currentMapID = 101
   check(Adapter:CheckMapChange(), "跨区检查返回已变化")
   check(Adapter.pending, "跨区检查已排队重排")
-  check(type(scheduled) == "function", "跨区检查安排去抖回调")
-  flushTimer()
-  check(dirtyCount == 1, "去抖后触发 MarkDirty")
+  check(pending(0.2) == 1, "跨区检查安排 0.2s 去抖回调")
+  flushTimer(0.2)
+  check(dirtyCount == 0, "去抖后绝不调用 MarkDirty（不写暴雪脏标记）")
   check(not Adapter.pending, "去抖完成后释放 pending")
+  check(pending(0) == 1, "去抖后只调度下一帧视觉重排")
+  flushTimer(0)
+  check(dirtyCount == 0, "视觉重排回调不调用 MarkDirty")
+  check(Adapter.stats.errors == 0, "视觉重排无内部错误")
 
-  dirtyCount = 0
+  scheduled = {}
   currentMapID = nil
   check(not Adapter:CheckMapChange(), "地图暂不可用不触发重排")
-  check(not scheduled, "地图暂不可用不安排回调")
+  check(pending(0) == 0 and pending(0.2) == 0, "地图暂不可用不安排回调")
 
   check(Adapter.zonePollInterval >= 1 and Adapter.zonePollInterval <= 2, "周期检查间隔为 1–2 秒")
   Adapter.zonePollStarted = false
-  scheduled = nil
+  scheduled = {}
   check(Adapter:StartZonePoll(), "启动区域周期检查")
   check(Adapter.zonePollStarted, "周期检查标记为运行中")
   check(type(pollTick) == "function", "周期检查已安排下一次 tick")
@@ -522,10 +557,66 @@ if type(Adapter.CheckMapChange) == "function" and type(Adapter.StartZonePoll) ==
   currentMapID = 102
   pollTick()
   check(Adapter.pending, "周期 tick 在地图变化后排队重排")
-  check(type(scheduled) == "function", "周期 tick 复用去抖重排")
-  flushTimer()
-  check(dirtyCount == 1, "周期 tick 去抖后触发 MarkDirty")
+  check(pending(0.2) == 1, "周期 tick 复用 0.2s 去抖")
+  flushTimer(0.2)
+  check(dirtyCount == 0, "周期 tick 去抖后绝不调用 MarkDirty")
+  check(pending(0) == 1, "周期 tick 去抖后只调度下一帧视觉重排")
+  flushTimer(0)
+  check(dirtyCount == 0, "周期 tick 视觉重排不调用 MarkDirty")
+  check(Adapter.stats.errors == 0, "周期 tick 视觉重排无内部错误")
 end
+
+----------------------------------------------------------------
+-- 12) 选中（超级追踪）任务最高优先：外图/红也排第一；无选中/缺失/异常回退原排序
+----------------------------------------------------------------
+reset()
+currentMapID = 100
+probeCaps()
+QD.ctx = nil
+QD.stale = true
+isOnMapResults = {
+  [101] = true,  -- 本图·灰
+  [102] = true,  -- 本图·绿
+  [103] = true,  -- 本图·黄
+  [104] = false, -- 外图·红
+  [105] = true,  -- 本图·未知
+}
+difficultyLevels = {
+  [101] = 40, [102] = 55, [103] = 60, [104] = 70,
+}
+superTrackedQuestID = 104
+local kSel = key(104)
+check(kSel.selected == true, "选中任务 q104 key.selected=true")
+check(kSel.zone == 2 and kSel.color == E.RED, "选中任务仍保留外图红属性")
+for _, id in ipairs({ 101, 102, 103, 105 }) do
+  local k = key(id)
+  check(k.selected == false, "未选中任务 q" .. id .. " key.selected=false")
+  check(E.Compare(kSel, k), "选中的外图红任务 q104 必须排在本图任务 q" .. id .. " 之前")
+  check(not E.Compare(k, kSel), "本图任务 q" .. id .. " 不得排在选中任务之前")
+end
+
+superTrackedQuestID = 101
+local k101Selected = key(101)
+local k104Unselected = key(104)
+check(k101Selected.selected == true, "切换选中后 q101 selected=true")
+check(k104Unselected.selected == false, "切换选中后 q104 selected=false")
+check(E.Compare(k101Selected, k104Unselected), "选中任务 q101 排第一")
+
+superTrackedQuestID = 0
+check(key(101).selected == false, "超追踪 ID=0 视为无选中")
+
+superTrackedQuestID = "error"
+QD.stale = true
+local okErr, kErr = pcall(QD.BuildKey, QD, 101)
+check(okErr and type(kErr) == "table" and kErr.selected == false,
+  "C_SuperTrack 抛错时回退为未选中：" .. tostring(kErr))
+
+C_SuperTrack = nil
+probeCaps()
+QD.stale = true
+local kNoApi = key(101)
+check(kNoApi.selected == false, "C_SuperTrack 缺失时回退为未选中")
+check(caps.superTrackQuestID == false, "能力探测记录超级追踪 API 缺失")
 
 print(string.format("QuestData map tests: %d checks, %d failures", checks, failures))
 os.exit(failures == 0 and 0 or 1)

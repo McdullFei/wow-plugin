@@ -21,6 +21,43 @@ local function getDeps()
   return Commands.deps or {}
 end
 
+local function yesNo(value)
+  return value and "是" or "否"
+end
+
+local function countOnMap(entries, mapID)
+  local count = 0
+  local wanted = tonumber(mapID)
+  if not wanted or type(entries) ~= "table" then return count end
+  for index = 1, #entries do
+    local entry = entries[index]
+    if type(entry) == "table" and tonumber(entry.mapID) == wanted then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function countMapBuckets(data)
+  local count = 0
+  if data and type(data.builtinByMap) == "table" then
+    for _ in pairs(data.builtinByMap) do count = count + 1 end
+  end
+  return count
+end
+
+local function entryState(deps, entry)
+  if deps.store then return deps.store:GetState(entry) end
+  return "unknown"
+end
+
+local function printEntryBrief(deps, entry, prefix)
+  if type(entry) ~= "table" then return end
+  out(string.format("%s%s %s  地图=%s 坐标=%s 状态=%s",
+    prefix or "    - ", tostring(entry.id), tostring(entry.label or ""),
+    tostring(entry.mapID), U.FormatCoord(entry.x, entry.y), entryState(deps, entry)))
+end
+
 function Commands:Init(deps)
   self.deps = type(deps) == "table" and deps or nil
   return self
@@ -43,12 +80,14 @@ function Commands:Help()
   out("  /cg list [all]         列出当前地图条目（all=全部地图与角色）")
   out("  /cg pin <id|序号>      选中条目并设置唯一用户路点")
   out("  /cg clear              取消选中并恢复原路点（不清除数据）")
-  out("  /cg scan               列出任务日志中的 object/item 目标")
+  out("  /cg scan               列出任务日志目标并检查内置坐标覆盖")
+  out("  /cg find <任务名|ID>   按任务名/任务 ID/条目名搜索覆盖情况")
+  out("  /cg near [数量]        列出当前地图最近目标与距离")
   out("  /cg delete <id>        删除自己的用户记录")
   out("  /cg done <id>          手动标记完成；/cg undo <id> 撤销")
   out("  /cg on | /cg off       启用/停用地图 Pin 与屏幕提示")
   out("  /cg waypoint on|off    是否占用唯一用户路点")
-  out("  /cg status             显示版本、能力、地图与选中状态")
+  out("  /cg status             显示地图覆盖、任务日志、最近目标与 Pin/屏幕诊断")
   out("  /cg debug              开/关调试输出")
   out("  /cg export             打印当前角色用户记录（Lua 表）")
   out("  /cg probe              实机 P0 探针（含可逆路点往返）")
@@ -173,21 +212,33 @@ function Commands:Scan()
   end
 
   local allEntries = deps.store and deps.store:GetAllEntries({ allCharacters = true }) or {}
-  local byQuest = {}
-  for index = 1, #allEntries do
-    local entry = allEntries[index]
-    if entry.questID then byQuest[entry.questID] = entry end
-  end
+  local currentMapID = deps.compat:GetCurrentMapID()
 
-  out(string.format("任务日志：%d 条，扫描 object/item 目标", #quests))
+  out(string.format("任务日志：%d 条，扫描 object/item 目标与内置坐标", #quests))
   local limit = math.min(#quests, 20)
   for index = 1, limit do
     local quest = quests[index]
-    out(string.format("Q %s %s", tostring(quest.questID), tostring(quest.title or "")))
-    local matched = byQuest[quest.questID]
-    if matched then
-      out(string.format("  已匹配数据集：%s（%s）", tostring(matched.label), tostring(matched.id)))
+    local title = tostring(quest.title or "")
+    out(string.format("Q %s %s", tostring(quest.questID), title))
+
+    local matches = deps.diagnostics
+      and deps.diagnostics.FindEntriesForQuest(allEntries, quest.questID)
+      or {}
+    if #matches == 0 then
+      out(string.format("  收录：0 条；内置库无该任务目标坐标，可走到目标旁执行 /cg here %s",
+        title ~= "" and title or tostring(quest.questID)))
+    else
+      out(string.format("  收录：%d 条（当前地图 %d 条）", #matches,
+        countOnMap(matches, currentMapID)))
+      local shown = math.min(#matches, 3)
+      for matchIndex = 1, shown do
+        printEntryBrief(deps, matches[matchIndex], "    - ")
+      end
+      if #matches > shown then
+        out(string.format("    ……另有 %d 条", #matches - shown))
+      end
     end
+
     local objectives = deps.compat:GetQuestObjectives(quest.questID)
     if type(objectives) ~= "table" or #objectives == 0 then
       out("  （无目标数据）")
@@ -206,6 +257,115 @@ function Commands:Scan()
   end
   if #quests > limit then
     out(string.format("……仅显示前 %d 个任务，共 %d 个。", limit, #quests))
+  end
+end
+
+function Commands:Find(text)
+  local deps = getDeps()
+  local query = U.Trim(text)
+  if query == "" then
+    out("用法：/cg find <任务名|任务ID|条目名>")
+    return
+  end
+  if not deps.diagnostics then
+    out("诊断模块未加载。")
+    return
+  end
+
+  local allEntries = deps.store and deps.store:GetAllEntries({ allCharacters = true }) or {}
+  local questLog = deps.compat and deps.compat:GetQuestLogEntries() or {}
+  local currentMapID = deps.compat and deps.compat:GetCurrentMapID() or nil
+  local rows = deps.diagnostics.FindQuestRows(questLog, allEntries, query)
+  out(string.format("按任务名/ID匹配：%d 个任务", #rows))
+  for index = 1, math.min(#rows, 10) do
+    local row = rows[index]
+    local title = row.title ~= "" and row.title or "（无标题）"
+    if row.matchCount == 0 then
+      out(string.format("  Q%d %s：收录 0 条；无该任务目标坐标，可 /cg here %s 现场补点",
+        row.questID, title, title))
+    else
+      out(string.format("  Q%d %s：收录 %d 条（当前地图 %d 条）",
+        row.questID, title, row.matchCount, countOnMap(row.entries, currentMapID)))
+      local shown = math.min(#row.entries, 3)
+      for entryIndex = 1, shown do
+        printEntryBrief(deps, row.entries[entryIndex])
+      end
+      if #row.entries > shown then
+        out(string.format("    ……另有 %d 条", #row.entries - shown))
+      end
+    end
+  end
+  if #rows > 10 then
+    out(string.format("  ……仅显示前 10 个任务，共 %d 个。", #rows))
+  end
+
+  local labelMatches = deps.diagnostics.FindLabelMatches(allEntries, query)
+  out(string.format("按条目名匹配：%d 条", #labelMatches))
+  for index = 1, math.min(#labelMatches, 10) do
+    printEntryBrief(deps, labelMatches[index])
+  end
+  if #labelMatches > 10 then
+    out(string.format("  ……仅显示前 10 条，共 %d 条。", #labelMatches))
+  end
+
+  local wantedQuestID = tonumber(query)
+  if wantedQuestID and wantedQuestID == math.floor(wantedQuestID) then
+    local direct = deps.diagnostics.FindEntriesForQuest(allEntries, wantedQuestID)
+    out(string.format("任务 %d：收录 %d 条", wantedQuestID, #direct))
+    for index = 1, math.min(#direct, 10) do
+      printEntryBrief(deps, direct[index])
+    end
+    if #direct == 0 then
+      out("  内置库无该任务目标坐标；请走到目标旁执行 /cg here <任务名> 现场补点。")
+    end
+  end
+
+  if #rows == 0 and #labelMatches == 0 and not wantedQuestID then
+    out("未找到匹配的任务或条目。若任务在日志中但无坐标，请 /cg here <任务名> 现场补点。")
+  end
+end
+
+function Commands:Near(rest)
+  local deps = getDeps()
+  if not deps.diagnostics or not deps.compat or not deps.store then
+    out("诊断模块或兼容层未加载。")
+    return
+  end
+  local currentMapID = deps.compat:GetCurrentMapID()
+  if not currentMapID then
+    out("无法获取当前地图，请进入游戏世界后重试。")
+    return
+  end
+  local px, py = deps.compat:GetPlayerPosition(currentMapID)
+  if not px or not py then
+    out("无法获取玩家坐标，请进入游戏世界后重试。")
+    return
+  end
+
+  local limit = tonumber(U.Trim(rest)) or 5
+  if limit < 1 then limit = 1 end
+  if limit > 20 then limit = 20 end
+
+  local mapEntries = deps.store:GetAllEntries({ mapID = currentMapID })
+  local nearest = deps.diagnostics.FindNearest(mapEntries, px, py, currentMapID, {
+    stateFn = function(entry) return deps.store:GetState(entry) end,
+    limit = limit,
+    skipStates = { done = true, disabled = true },
+  })
+  out(string.format("附近目标（地图 %s %s，玩家 %s，距离=地图跨度百分比）：",
+    tostring(currentMapID), tostring(deps.compat:GetMapName(currentMapID) or ""),
+    U.FormatCoord(px * 100, py * 100)))
+  if #nearest == 0 then
+    out("当前地图没有可显示的未完成目标；可用 /cg list 查看全部，或 /cg here 现场补点。")
+    return
+  end
+  for index = 1, #nearest do
+    local item = nearest[index]
+    local entry = item.entry
+    out(string.format("  %d. %s  %s  距 %s  状态=%s  %s",
+      index, tostring(entry.label or ""), U.FormatCoord(entry.x, entry.y),
+      deps.diagnostics.FormatDistance(item.distance), tostring(item.state),
+      tostring(entry.id)))
   end
 end
 
@@ -365,30 +525,139 @@ function Commands:Status()
   local deps = getDeps()
   local db = deps.db or {}
   out(string.format("CollectibleGuide %s  启用=%s 调试=%s 用户路点=%s",
-    tostring(ns.version or "?"), db.enabled and "是" or "否", db.debug and "是" or "否",
+    tostring(ns.version or "?"), yesNo(db.enabled), yesNo(db.debug),
     db.useNativeWaypoint == false and "关" or "开"))
   if deps.compat then
     out("角色：" .. tostring(deps.store and deps.store:GetCurrentCharacter() or "?"))
     out("能力：" .. deps.compat:Summary())
-    local mapID = deps.compat:GetCurrentMapID()
-    out(string.format("当前地图：%s %s", tostring(mapID),
-      tostring(mapID and deps.compat:GetMapName(mapID) or "")))
-    out("导航帧位置有效：" .. tostring(deps.compat:NavigationHasScreenPosition(
-      deps.compat:GetNavigationFrame())))
-    out("超追踪用户路点：" .. tostring(deps.compat:IsSuperTrackingUserWaypoint()))
-    out("已安装 TaskTrackingSort：" .. tostring(deps.compat:IsAddOnLoaded("TaskTrackingSort")))
   end
+
+  local currentMapID = deps.compat and deps.compat:GetCurrentMapID() or nil
+  local mapInfo = currentMapID and deps.compat and deps.compat:GetMapInfo(currentMapID) or nil
+  local mapName = currentMapID and deps.compat and deps.compat:GetMapName(currentMapID) or nil
+  if currentMapID then
+    local parent = ""
+    if type(mapInfo) == "table" and tonumber(mapInfo.parentMapID)
+        and tonumber(mapInfo.parentMapID) > 0 then
+      parent = " 父地图=" .. tostring(mapInfo.parentMapID)
+    end
+    out(string.format("当前地图：%s %s%s", tostring(currentMapID), tostring(mapName or ""), parent))
+  else
+    out("当前地图：无（C_Map.GetBestMapForUnit 不可用或未进入世界）")
+  end
+
+  local allEntries = deps.store and deps.store:GetAllEntries({ allCharacters = true }) or {}
+  local mapEntries = currentMapID and deps.store
+    and deps.store:GetAllEntries({ mapID = currentMapID }) or {}
+  local sources = deps.diagnostics and deps.diagnostics.CountSources(mapEntries)
+    or { builtin = 0, user = 0, other = 0 }
+  local stateCounts, total = { available = 0, picked = 0, done = 0, unknown = 0, disabled = 0 }, 0
+  if deps.diagnostics then
+    stateCounts, total = deps.diagnostics.SummarizeStates(mapEntries, function(entry)
+      return entryState(deps, entry)
+    end)
+  end
+  local builtinTotal = deps.data and #deps.data:GetBuiltin() or 0
+  local builtinMaps = countMapBuckets(deps.data)
+  out(string.format("覆盖：内置 %d 条 / %d 张图；当前地图 内置 %d / 用户 %d / 合计 %d",
+    builtinTotal, builtinMaps, sources.builtin or 0, sources.user or 0, total))
+  out(string.format("状态：available=%d picked=%d done=%d unknown=%d disabled=%d",
+    stateCounts.available or 0, stateCounts.picked or 0, stateCounts.done or 0,
+    stateCounts.unknown or 0, stateCounts.disabled or 0))
+
   if deps.store then
     local selected = deps.store:GetSelected()
-    local userCount = #deps.store:GetEntries({ allCharacters = true })
-    local builtinCount = deps.data and #deps.data:GetBuiltin() or 0
-    out(string.format("记录：用户 %d / 内置 %d", userCount, builtinCount))
     if selected then
-      out(string.format("选中：%s %s 状态=%s", tostring(selected.id), tostring(selected.label),
-        tostring(deps.store:GetState(selected))))
+      local mapNote = ""
+      if currentMapID and tonumber(selected.mapID) ~= tonumber(currentMapID) then
+        mapNote = "（不在当前地图）"
+      end
+      out(string.format("选中：%s %s 状态=%s 地图=%s%s", tostring(selected.id),
+        tostring(selected.label), tostring(deps.store:GetState(selected)),
+        tostring(selected.mapID), mapNote))
     else
       out("选中：无")
     end
+  end
+
+  local questLog = deps.compat and deps.compat:GetQuestLogEntries() or {}
+  if type(questLog) ~= "table" or #questLog == 0 then
+    out("任务日志：无（API 不可用或日志为空）")
+  else
+    out(string.format("任务日志：%d 个", #questLog))
+    local rows = deps.diagnostics and deps.diagnostics.MatchQuestLog(allEntries, questLog) or {}
+    for index = 1, math.min(#rows, 10) do
+      local row = rows[index]
+      local title = row.title ~= "" and row.title or "（无标题）"
+      if row.matchCount == 0 then
+        out(string.format("  Q%d %s：收录 0 条；无该任务目标坐标，可 /cg here %s 现场补点",
+          row.questID, title, title))
+      else
+        out(string.format("  Q%d %s：收录 %d 条（当前地图 %d 条）",
+          row.questID, title, row.matchCount, countOnMap(row.entries, currentMapID)))
+      end
+    end
+    if #rows > 10 then
+      out(string.format("  ……仅显示前 10 个任务，共 %d 个。", #rows))
+    end
+  end
+
+  if total == 0 then
+    out("最近目标：无（当前地图没有条目；可用 /cg here <标签> 现场补点）")
+  elseif deps.diagnostics and currentMapID then
+    local px, py = deps.compat:GetPlayerPosition(currentMapID)
+    local nearest = {}
+    if px and py then
+      nearest = deps.diagnostics.FindNearest(mapEntries, px, py, currentMapID, {
+        stateFn = function(entry) return entryState(deps, entry) end,
+        limit = 1,
+        skipStates = { done = true, disabled = true },
+      })
+    end
+    if nearest[1] then
+      local item = nearest[1]
+      out(string.format("最近目标：%s（%s） 距 %s 状态=%s",
+        tostring(item.entry.label or ""), tostring(item.entry.id),
+        deps.diagnostics.FormatDistance(item.distance), tostring(item.state)))
+    else
+      out("最近目标：无（当前地图条目均已完成/禁用、坐标无效或玩家坐标不可用）")
+    end
+  else
+    out("最近目标：无法计算（诊断模块或玩家坐标不可用）")
+  end
+
+  local pinDiag = deps.mapPins and deps.mapPins.GetDiagnostics
+    and deps.mapPins:GetDiagnostics() or nil
+  if type(pinDiag) ~= "table" then
+    out("地图 Pin：尚未刷新（世界地图未打开或插件刚加载）")
+  else
+    local canvasText = yesNo(pinDiag.canvas)
+    if pinDiag.width and pinDiag.width > 0 and pinDiag.height and pinDiag.height > 0 then
+      canvasText = string.format("%s %dx%d scale=%s", canvasText,
+        pinDiag.width, pinDiag.height, tostring(pinDiag.scale or 1))
+    end
+    local mapText = "无"
+    if pinDiag.mapID then
+      mapText = string.format("%s（%s）", tostring(pinDiag.mapID), tostring(pinDiag.mapSource or "?"))
+    end
+    out(string.format("地图 Pin：启用=%s 钩子=%s 画布=%s 地图=%s 条目=%d 可见=%d 渲染=%d 原因=%s",
+      yesNo(pinDiag.enabled), yesNo(pinDiag.hooked), canvasText, mapText,
+      tonumber(pinDiag.entries) or 0, tonumber(pinDiag.visible) or 0,
+      tonumber(pinDiag.rendered) or 0, tostring(pinDiag.reason or "")))
+    if pinDiag.error then
+      out("  Pin 错误：" .. tostring(pinDiag.error))
+    end
+  end
+
+  local screenDiag = deps.screenMarker and deps.screenMarker.GetDiagnostics
+    and deps.screenMarker:GetDiagnostics() or nil
+  if type(screenDiag) ~= "table" then
+    out("屏幕提示：未初始化")
+  else
+    out(string.format("屏幕提示：启用=%s 可见=%s 原因=%s 选中=%s 状态=%s",
+      yesNo(screenDiag.enabled), yesNo(screenDiag.visible),
+      tostring(screenDiag.reason or ""), tostring(screenDiag.entryID or "无"),
+      tostring(screenDiag.state or "unknown")))
   end
 end
 
@@ -406,6 +675,10 @@ function Commands:Dispatch(message)
     self:Clear()
   elseif command == "scan" then
     self:Scan()
+  elseif command == "find" then
+    self:Find(rest)
+  elseif command == "near" then
+    self:Near(rest)
   elseif command == "delete" then
     self:Delete(rest)
   elseif command == "done" then

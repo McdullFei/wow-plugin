@@ -77,11 +77,31 @@ function QuestData:MarkStale()
   self.stale = true
 end
 
+-- 选中/超级追踪任务 ID：只读 C_SuperTrack.GetSuperTrackedQuestID（缺失/异常/<=0 回退 nil）。
+function QuestData:GetSuperTrackedQuestID()
+  local cst = C_SuperTrack
+  if type(cst) ~= "table" or type(cst.GetSuperTrackedQuestID) ~= "function" then return nil end
+  local id = call(cst.GetSuperTrackedQuestID)
+  if type(id) ~= "number" or id <= 0 then return nil end
+  return id
+end
+
+function QuestData:IsSuperTrackedQuest(questID)
+  if type(questID) ~= "number" or questID <= 0 then return false end
+  local tracked = self:GetSuperTrackedQuestID()
+  return tracked ~= nil and tracked == questID
+end
+
+local function buildSignature(mapID, level, count, superID)
+  return tostring(mapID or "nil") .. ":" .. tostring(level) .. ":" .. tostring(count) .. ":" .. tostring(superID or 0)
+end
+
 function QuestData:QuickSignature()
   local mapID = self:GetCurrentMapID()
   local level = self:GetPlayerLevel()
   local count = call(C_QuestLog and C_QuestLog.GetNumQuestLogEntries) or 0
-  return tostring(mapID or "nil") .. ":" .. tostring(level) .. ":" .. tostring(count)
+  local superID = self:GetSuperTrackedQuestID() or 0
+  return buildSignature(mapID, level, count, superID)
 end
 
 -- 周期检查专用：只比较 C_Map.GetBestMapForUnit，地图变化时使缓存失效。
@@ -197,7 +217,8 @@ function QuestData:EnsureFresh()
   local mapID = self:GetCurrentMapID()
   local level = self:GetPlayerLevel()
   local count = call(C_QuestLog and C_QuestLog.GetNumQuestLogEntries) or 0
-  local sig = tostring(mapID or "nil") .. ":" .. tostring(level) .. ":" .. tostring(count)
+  local superID = self:GetSuperTrackedQuestID() or 0
+  local sig = buildSignature(mapID, level, count, superID)
   local ctx = self.ctx
   if (not ctx) or self.stale or ctx.sig ~= sig then
     self.stale = false
@@ -504,10 +525,11 @@ function QuestData:BuildKey(questID)
   local engine = ns.SortEngine
   if type(engine) ~= "table" then return nil end
   if type(questID) ~= "number" then return nil end
+  local selected = self:IsSuperTrackedQuest(questID)
 
   local ctx = self:EnsureFresh()
   if not ctx then
-    return engine.MakeKey(1, engine.UNKNOWN, nil, questID)
+    return engine.MakeKey(1, engine.UNKNOWN, nil, questID, nil, selected)
   end
 
   local color = self:GetColorRank(questID, ctx)
@@ -523,7 +545,7 @@ function QuestData:BuildKey(questID)
     zone = 2
   end
 
-  return engine.MakeKey(zone, color, level, questID)
+  return engine.MakeKey(zone, color, level, questID, nil, selected)
 end
 
 function QuestData:GetTitle(questID)
@@ -557,6 +579,7 @@ function QuestData:PrintReport()
   else
     ns:Print("  上下文不可用（无法读取地图/任务数据）")
   end
+  ns:Print("  选中（超级追踪）任务：" .. tostring(self:GetSuperTrackedQuestID() or "无"))
 end
 
 return QuestData

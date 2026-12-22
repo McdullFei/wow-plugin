@@ -101,6 +101,7 @@ local strictSample = {
   E.MakeKey(0, E.GREY, 10, 1),
   E.MakeKey(0, E.GREEN, 10, 2),
   E.MakeKey(0, E.RED, 10, 1),
+  E.MakeKey(2, E.RED, 10, 1, nil, true),
 }
 for i = 1, #strictSample do
   for j = 1, #strictSample do
@@ -109,6 +110,41 @@ for i = 1, #strictSample do
     check(not (ab and ba), string.format("strict violation at %d/%d", i, j))
   end
 end
+
+-- 9) selected（选中/超级追踪）为最高优先级，先于 prio/zone/color
+check(E.MakeKey(0, E.GREY, 10, 1).selected == false, "MakeKey 默认 selected=false")
+local sel = {
+  E.MakeKey(0, E.GREY, 1, 50),
+  E.MakeKey(2, E.DISABLED, nil, 51, nil, true),
+  E.MakeKey(1, E.RED, 99, 52),
+  E.MakeKey(0, E.RED, 99, 53, 0),
+}
+table.sort(sel, E.Compare)
+check(sel[1].id == 51 and sel[1].selected == true, "selected should sort before all other quests")
+check(sel[2].id == 50 and sel[3].id == 53 and sel[4].id == 52,
+  "non-selected quests keep zone/color order after selected")
+
+-- 多个 selected 之间仍按原排序键比较
+local selBoth = {
+  E.MakeKey(2, E.RED, 90, 60, nil, true),
+  E.MakeKey(0, E.GREY, 1, 61, nil, true),
+}
+table.sort(selBoth, E.Compare)
+check(selBoth[1].id == 61 and selBoth[2].id == 60, "selected quests fall back to zone/color order")
+
+-- selected 也优先于暴雪 prio（respectBlizzardTopPriority 的 prio 键）
+local selPrio = {
+  E.MakeKey(0, E.GREY, 1, 62, 0, false),
+  E.MakeKey(2, E.DISABLED, 99, 63, 2, true),
+}
+table.sort(selPrio, E.Compare)
+check(selPrio[1].id == 63, "selected should sort before highest Blizzard prio")
+
+-- KeysEqual 区分 selected
+check(E.KeysEqual(E.MakeKey(0, 1, 10, 5, nil, true), E.MakeKey(0, 1, 10, 5, nil, true)),
+  "KeysEqual same selected=true")
+check(not E.KeysEqual(E.MakeKey(0, 1, 10, 5, nil, false), E.MakeKey(0, 1, 10, 5, nil, true)),
+  "KeysEqual distinguishes selected")
 
 print(string.format("SortEngine tests: %d checks, %d failures", checks, failures))
 os.exit(failures == 0 and 0 or 1)

@@ -54,8 +54,8 @@ def static_checks() -> int:
     if "## Interface: 16001" not in toc_text:
         fail("TOC Interface 不是 16001")
         failures += 1
-    if "## Version: 0.2.0" not in toc_text:
-        fail("TOC Version 不是 0.2.0")
+    if "## Version: 0.2.3" not in toc_text:
+        fail("TOC Version 不是 0.2.3")
         failures += 1
     if "## X-License: GPL-3.0" not in toc_text:
         fail("TOC 缺少 X-License: GPL-3.0")
@@ -100,8 +100,8 @@ def static_checks() -> int:
     core = ADDON / "Core.lua"
     if core.is_file():
         core_text = core.read_text(encoding="utf-8")
-        if 'ns.version = "0.2.0"' not in core_text:
-            fail("Core.lua 的 ns.version 不是 0.2.0")
+        if 'ns.version = "0.2.3"' not in core_text:
+            fail("Core.lua 的 ns.version 不是 0.2.3")
             failures += 1
     else:
         fail("缺少 Core.lua")

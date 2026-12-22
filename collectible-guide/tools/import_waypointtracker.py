@@ -50,7 +50,13 @@ STORE_PRIORITY = {
 
 BLOCK_RE = re.compile(r"\[==\[\r?\n(.*?)\r?\n\]==\]", re.S)
 REF_RE = re.compile(r"([UOI])(\d+)")
-LIBRARY_MARKER = "library's collection"
+GENERIC_LABEL_RE = re.compile(r"Object #\d+", re.I)
+QUEST_CATEGORY = "quest-object"
+CATEGORY_KEYS = ("questObjects",)
+CATEGORY_NAMES = {
+    "questObjects": QUEST_CATEGORY,
+}
+
 
 
 def sha256(path: Path) -> str:
@@ -142,6 +148,7 @@ class ImportData:
             "title_rank": -1,
             "areas": set(),
             "object_refs": set(),
+            "objective_refs": set(),
             "item_refs": set(),
         })
 
@@ -186,6 +193,8 @@ class ImportData:
             objects, items, _units = parse_refs(value)
             record["object_refs"].update(objects)
             record["item_refs"].update(items)
+        objective_objects, _objective_items, _objective_units = parse_refs(fields[9])
+        record["objective_refs"].update(objective_objects)
 
     def add_item(self, store: str, fields: list[str]):
         if len(fields) < 3 or not fields[1].isdigit():
@@ -216,23 +225,6 @@ class ImportData:
                 self.add_quest(store, fields)
             elif tag == "I":
                 self.add_item(store, fields)
-
-
-def load_library_books(zip_path: Path) -> dict[int, dict]:
-    with zipfile.ZipFile(zip_path) as archive:
-        text = archive.read(DATA_DIR + "Items_enUS.lua").decode("utf-8")
-    books = {}
-    for line in text.splitlines():
-        line = line.rstrip("\r")
-        if "\t" not in line:
-            continue
-        fields = line.split("\t")
-        if len(fields) < 3 or not fields[0].isdigit():
-            continue
-        if LIBRARY_MARKER not in fields[2].lower():
-            continue
-        books[int(fields[0])] = {"name": fields[1].strip(), "description": fields[2].strip()}
-    return books
 
 
 def coordinate(value: int) -> float:
@@ -271,43 +263,46 @@ def lua_list(values) -> str:
     return "{" + ", ".join(str(value) for value in values) + "}"
 
 
-def build_entries(data: ImportData, library_books: dict[int, dict]):
+def build_entries(data: ImportData):
     # Reverse item -> object associations from I records.
     item_objects: dict[int, set[int]] = {}
     for item_id, record in data.items.items():
         for object_id in record["objects"]:
             item_objects.setdefault(object_id, set()).add(item_id)
 
-    library_ids = set(library_books)
-    library_item_objects: dict[int, set[int]] = {}
-    for item_id in library_ids:
-        record = data.items.get(item_id)
-        if not record:
-            library_item_objects[item_id] = set()
-            continue
-        library_item_objects[item_id] = {
-            object_id for object_id in record["objects"]
-            if object_id in data.objects and data.objects[object_id]["spots"]
-        }
-    library_object_ids = set()
-    for objects in library_item_objects.values():
-        library_object_ids.update(objects)
-
     # Reverse quest -> object associations from Q giver/ender/needs.
     object_quests: dict[int, set[int]] = {}
+    objective_quests: dict[int, set[int]] = {}
     for quest_id, record in data.quests.items():
         for object_id in record["object_refs"]:
             object_quests.setdefault(object_id, set()).add(quest_id)
+        for object_id in record["objective_refs"]:
+            objective_quests.setdefault(object_id, set()).add(quest_id)
 
     entries = []
+    category_entries = {key: 0 for key in CATEGORY_KEYS}
+    category_objects = {key: set() for key in CATEGORY_KEYS}
+    source_object_entries = sum(
+        len(record["spots"]) for record in data.objects.values()
+    )
+    source_quest_entries = sum(
+        len(record["areas"]) for record in data.quests.values()
+    )
 
     for object_id in sorted(data.objects):
         record = data.objects[object_id]
         if not record["spots"]:
             continue
-        label = record["name"] or f"Object #{object_id}"
+        objective_quest_ids = sorted(objective_quests.get(object_id, set()))
+        if not objective_quest_ids:
+            continue
+        label = record["name"].strip()
+        if not label or GENERIC_LABEL_RE.fullmatch(label):
+            continue
         item_ids = sorted(item_objects.get(object_id, set()))
         quest_ids = sorted(object_quests.get(object_id, set()))
+        category_key = "questObjects"
+        category_objects[category_key].add(object_id)
         for map_id, x, y in sorted(record["spots"]):
             entry = {
                 "id": f"wt:o:{object_id}:{map_id}:{x}:{y}",
@@ -319,6 +314,8 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
                 "confidence": "exact",
                 "kind": "object",
                 "objectID": object_id,
+                "category": QUEST_CATEGORY,
+                "objectiveQuestIDs": objective_quest_ids,
             }
             if item_ids:
                 entry["itemIDs"] = item_ids
@@ -326,34 +323,13 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
                 entry["itemID"] = item_ids[0]
             if quest_ids:
                 entry["questIDs"] = quest_ids
-            if object_id in library_object_ids:
-                entry["group"] = "library-book"
+            category_entries[category_key] += 1
             entries.append(entry)
 
-    for quest_id in sorted(data.quests):
-        record = data.quests[quest_id]
-        if not record["areas"]:
-            continue
-        label = record["title"] or f"Quest #{quest_id}"
-        item_ids = sorted(record["item_refs"])
-        object_ids = sorted(record["object_refs"])
-        for map_id, x, y in sorted(record["areas"]):
-            entry = {
-                "id": f"wt:q:{quest_id}:{map_id}:{x}:{y}",
-                "source": "builtin",
-                "mapID": map_id,
-                "x": coordinate(x),
-                "y": coordinate(y),
-                "label": label,
-                "confidence": "approximate",
-                "kind": "quest",
-                "questID": quest_id,
-            }
-            if item_ids:
-                entry["itemIDs"] = item_ids
-            if object_ids:
-                entry["objectIDs"] = object_ids
-            entries.append(entry)
+    # Quest area records are intentionally not emitted. Only O records that
+    # Q needs reference as object objectives are kept; giver/ender-only
+    # objects, item-drop associations, library books and profession nodes
+    # are not enough on their own.
 
     entries.sort(key=lambda entry: (
         entry["mapID"],
@@ -370,22 +346,8 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
             duplicates += 1
         seen.add(entry["id"])
 
-    library_spots = sum(1 for entry in entries if entry.get("group") == "library-book")
-    library_objects = {
-        entry["objectID"] for entry in entries if entry.get("group") == "library-book"
-    }
-    library_with_coords = [
-        item_id for item_id, objects in library_item_objects.items() if objects
-    ]
-    library_missing = [
-        {
-            "itemID": item_id,
-            "name": library_books[item_id]["name"],
-            "reason": "上游没有该物品的来源对象记录（I 记录），不推断坐标",
-        }
-        for item_id in sorted(library_ids)
-        if not library_item_objects.get(item_id)
-    ]
+    quest_objects = len(set().union(*category_objects.values())) if category_objects else 0
+    quest_object_entries = sum(category_entries.values())
 
     stats = {
         "schema": 1,
@@ -397,15 +359,19 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
         "objectsParsed": len(data.objects),
         "objectsWithCoords": sum(1 for record in data.objects.values() if record["spots"]),
         "objectEntries": sum(1 for entry in entries if entry["kind"] == "object"),
+        "questObjects": quest_objects,
+        "excludedObjects": (
+            sum(1 for record in data.objects.values() if record["spots"])
+            - quest_objects
+        ),
+        "excludedObjectEntries": source_object_entries - quest_object_entries,
         "questsParsed": len(data.quests),
         "questsWithArea": sum(1 for record in data.quests.values() if record["areas"]),
         "questEntries": sum(1 for entry in entries if entry["kind"] == "quest"),
+        "excludedQuestEntries": source_quest_entries,
         "itemsParsed": len(data.items),
         "maps": len({entry["mapID"] for entry in entries}),
-        "libraryBooks": len(library_ids),
-        "libraryBooksWithCoords": len(library_with_coords),
-        "libraryObjects": len(library_objects),
-        "librarySpots": library_spots,
+        "categories": dict(category_entries),
         "duplicateIds": duplicates,
         "duplicateRecords": data.duplicate_records,
         "invalidRecords": data.invalid,
@@ -420,17 +386,24 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
             "dataBuild": "1.60.1.71139",
         },
         "counts": stats,
-        "library": {
-            "books": len(library_ids),
-            "booksWithCoordinates": len(library_with_coords),
-            "objects": len(library_objects),
-            "spots": library_spots,
-            "missing": library_missing,
+        "filter": {
+            "policy": "只保留 Q needs 中 object 目标直接引用的 O 对象",
+            "questAreaEntries": "不生成 wt:q:* 条目；Q 记录仅用于对象关联",
+            "objectRule": [
+                "Q 字段 9（needs）中的 O 引用才保留",
+                "仅作为 giver/ender 的对象不保留",
+                "无名 Object #<id> 对象不保留",
+            ],
+            "itemDrops": (
+                "I 记录能识别对象→任务物品来源，但会把图书馆书籍、草药/矿石"
+                "等非直接任务对象带回，因此本版本不启用"
+            ),
+            "dropped": "非任务对象、任务 giver/ender、无名对象、图书馆书籍与全部任务区域条目",
+            "categories": dict(category_entries),
         },
         "samples": {
             "object": None,
-            "quest": None,
-            "library": None,
+            "arathi": None,
         },
         "output": {
             "path": "CollectibleGuide/DataBuiltin.lua",
@@ -444,12 +417,10 @@ def build_entries(data: ImportData, library_books: dict[int, dict]):
 def sample_entries(entries):
     samples = {}
     for entry in entries:
-        if entry.get("objectID") == 441250:
+        if entry.get("objectID") == 138492:
             samples["object"] = entry
-        if entry.get("questID") == 1050 and "Mythology" in entry.get("label", ""):
-            samples["quest"] = entry
-        if entry.get("objectID") == 386691:
-            samples["library"] = entry
+        if entry.get("mapID") == 1417 and entry.get("objectID") == 423569:
+            samples["arathi"] = entry
     return samples
 
 
@@ -469,15 +440,20 @@ def render_lua(entries, stats) -> str:
     for key in (
         "schema", "sourceAddon", "sourceData", "dataBuild", "dataDate",
         "objectsParsed", "objectsWithCoords", "objectEntries",
-        "questsParsed", "questsWithArea", "questEntries", "itemsParsed",
-        "maps", "libraryBooks", "libraryBooksWithCoords", "libraryObjects",
-        "librarySpots", "duplicateIds", "duplicateRecords", "invalidRecords",
+        "questObjects", "excludedObjects", "excludedObjectEntries",
+        "questsParsed", "questsWithArea", "questEntries", "excludedQuestEntries",
+        "itemsParsed", "maps",
+        "duplicateIds", "duplicateRecords", "invalidRecords",
     ):
         value = stats[key]
         if isinstance(value, str):
             lines.append(f"    {key} = {lua_quote(value)},")
         else:
             lines.append(f"    {key} = {value},")
+    lines.append("    categories = {")
+    for key in CATEGORY_KEYS:
+        lines.append(f"        {key} = {stats['categories'][key]},")
+    lines.append("    },")
     lines.append("    stores = " + lua_list(
         [lua_quote(store) for store in stats["stores"]]) + ",")
     lines.append("}")
@@ -486,7 +462,8 @@ def render_lua(entries, stats) -> str:
 
     ordered_keys = [
         "id", "source", "mapID", "x", "y", "label", "confidence", "kind",
-        "objectID", "questID", "itemIDs", "itemID", "objectIDs", "questIDs", "group",
+        "objectID", "itemIDs", "itemID", "questIDs", "objectiveQuestIDs",
+        "category",
     ]
     for entry in entries:
         parts = []
@@ -533,17 +510,13 @@ def main() -> int:
         for store, lines in iter_wtl1_blocks(text):
             data.feed(store, lines)
 
-    library_books = load_library_books(zip_path)
-    entries, stats, report = build_entries(data, library_books)
+    entries, stats, report = build_entries(data)
     samples = sample_entries(entries)
     report["samples"] = samples
 
     if stats["duplicateIds"]:
         print(f"生成结果存在重复 ID：{stats['duplicateIds']}", file=sys.stderr)
         return 3
-    if stats["librarySpots"] < 34:
-        print(f"图书馆坐标不足：{stats['librarySpots']} < 34", file=sys.stderr)
-        return 4
 
     lua_text = render_lua(entries, stats)
     report["source"]["sha256"] = sha256(zip_path)
@@ -566,8 +539,8 @@ def main() -> int:
     )
 
     print(f"已生成 {args.output}")
-    print(f"数据构建：{stats['dataBuild']}，条目 {len(entries)}（对象 {stats['objectEntries']} / 任务 {stats['questEntries']}）")
-    print(f"地图 {stats['maps']}，图书馆坐标 {stats['librarySpots']}（{stats['libraryBooksWithCoords']}/{stats['libraryBooks']} 本有坐标）")
+    print(f"数据构建：{stats['dataBuild']}，条目 {len(entries)}（任务对象 {stats['questObjects']} 个）")
+    print(f"地图 {stats['maps']}，剔除对象 {stats['excludedObjects']} 个 / 任务区域 {stats['excludedQuestEntries']} 条")
     print(f"报告 {args.report}")
     return 0
 

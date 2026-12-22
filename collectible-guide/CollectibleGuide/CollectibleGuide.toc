@@ -4,7 +4,7 @@
 ## Notes: Collectible and pickup point guide with map pins and screen hints.
 ## Notes-zhCN: 采集/拾取点指引：当前地图标记、选中用户路点、屏幕方向提示。
 ## Author: monsterfei
-## Version: 0.2.0
+## Version: 0.2.3
 ## SavedVariables: CollectibleGuideDB
 ## SavedVariablesPerCharacter: CollectibleGuideCharDB
 ## X-Category: Map
@@ -16,6 +16,7 @@ Data.lua
 DataBuiltin.lua
 Store.lua
 Progress.lua
+Diagnostics.lua
 Nav.lua
 MapPins.lua
 ScreenMarker.lua
